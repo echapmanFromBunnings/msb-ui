@@ -1,0 +1,2393 @@
+'use strict';
+
+/* ================================================================
+ * msb-ui frontend — vanilla JS, zero dependencies.
+ * Views: dashboard (landing), sandboxes, images, snapshots, security.
+ * Drawer per sandbox: overview+security / metrics / exec / logs.
+ * ================================================================ */
+
+// ------------------------------------------------------- dom helpers
+
+const $ = (sel) => document.querySelector(sel);
+
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'html') el.innerHTML = v;
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else if (k === 'value') el.value = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c == null || c === false) continue;
+    el.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+  }
+  return el;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// ------------------------------------------------------- formatting
+
+function fmtBytes(n) {
+  if (n == null || isNaN(n)) return '—';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0; n = Number(n);
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
+}
+function fmtInt(n) { return n == null || isNaN(n) ? '—' : Number(n).toLocaleString(); }
+function timeAgo(iso) {
+  if (!iso) return '—';
+  const t = new Date(iso).getTime();
+  if (isNaN(t)) return '—';
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return `${Math.round(s)}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+function timeHM(d = new Date()) {
+  return d.toTimeString().slice(0, 8);
+}
+// Defensive field extraction — CLI JSON shapes may drift between versions.
+function pick(obj, ...keys) {
+  if (!obj) return undefined;
+  for (const k of keys) {
+    const v = obj[k];
+    if (v !== undefined && v !== null) return v;
+  }
+  return undefined;
+}
+function sbName(sb) { return pick(sb, 'name'); }
+function sbImage(sb) { return pick(sb, 'image'); }
+function sbStatus(sb) { return pick(sb, 'status', 'state') || 'unknown'; }
+function isRunning(sb) { return /run/i.test(sbStatus(sb)); }
+function isStopped(sb) { return /stop/i.test(sbStatus(sb)); }
+
+// ------------------------------------------------------- api
+
+const state = {
+  view: 'dashboard',
+  cli: { installed: false, version: null },
+  sandboxes: [],
+  images: [],
+  snapshots: [],
+  netPolicies: {},
+  policies: {},       // id -> policy object
+  bindings: {},       // sandbox name -> { policyId, boundAt }
+  metrics: {},        // name -> rolling array of samples
+  aggBuf: [],         // dashboard aggregate samples {t, cpu, mem, memLimit}
+  events: loadEvents(),
+  lastStatuses: {},
+  drawer: null,       // { name, tab }
+  execHistory: loadExecHistory(),
+  expandedSnapGroups: new Set(),
+  snapCheckpoints: {}, // group -> data
+};
+
+function loadEvents() {
+  try { return JSON.parse(localStorage.getItem('msbui.events') || '[]'); } catch { return []; }
+}
+function pushEvent(text, kind = 'info') {
+  state.events.unshift({ ts: new Date().toISOString(), text, kind });
+  state.events = state.events.slice(0, 300);
+  try { localStorage.setItem('msbui.events', JSON.stringify(state.events)); } catch { /* full */ }
+}
+function loadExecHistory() {
+  try { return JSON.parse(localStorage.getItem('msbui.execHistory') || '[]'); } catch { return []; }
+}
+function pushExecHistory(cmd) {
+  cmd = cmd.trim();
+  if (!cmd) return;
+  state.execHistory = [cmd, ...state.execHistory.filter((c) => c !== cmd)].slice(0, 50);
+  try { localStorage.setItem('msbui.execHistory', JSON.stringify(state.execHistory)); } catch { /* full */ }
+}
+
+async function api(path, { method = 'GET', body } = {}) {
+  const res = await fetch(path, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* no body */ }
+  if (!res.ok) {
+    const err = new Error((data && (data.message || data.error)) || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    if (data && data.error === 'MSB_NOT_INSTALLED') setCliStatus(false);
+    throw err;
+  }
+  return data;
+}
+
+function toast(text, kind = 'info', ms = 4200) {
+  const t = h('div', { class: `toast ${kind}` }, text);
+  $('#toasts').appendChild(t);
+  setTimeout(() => t.remove(), ms);
+}
+
+function setBusy(btn, busy, labelBusy = 'Working…') {
+  if (!btn) return;
+  if (busy) {
+    btn.disabled = true;
+    btn.dataset.origHtml = btn.innerHTML;
+    btn.innerHTML = `<span class="spinner"></span> ${esc(labelBusy)}`;
+  } else {
+    btn.disabled = false;
+    if (btn.dataset.origHtml) btn.innerHTML = btn.dataset.origHtml;
+  }
+}
+
+// Two-step confirm for destructive actions.
+function confirmAction(btn, label, fn) {
+  if (btn.dataset.confirming) {
+    delete btn.dataset.confirming;
+    fn();
+    return;
+  }
+  btn.dataset.confirming = '1';
+  const orig = btn.innerHTML;
+  btn.innerHTML = esc(label);
+  btn.classList.add('danger');
+  setTimeout(() => {
+    if (btn.isConnected && btn.dataset.confirming) {
+      delete btn.dataset.confirming;
+      btn.innerHTML = orig;
+      btn.classList.remove('danger');
+    }
+  }, 3500);
+}
+
+// ------------------------------------------------------- icons
+
+const ICONS = {
+  dashboard: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1"/><rect x="9" y="9" width="5.5" height="5.5" rx="1"/></svg>',
+  sandbox: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5 14 4v8l-6 2.5L2 12V4z"/><path d="M2 4l6 2.5L14 4M8 6.5V14"/></svg>',
+  image: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="3" width="13" height="10" rx="1.5"/><circle cx="5.5" cy="7" r="1.2"/><path d="M2 12.5 6 9l3 2.5 3-3 2 2"/></svg>',
+  snapshot: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2"/></svg>',
+  security: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5 13.5 4v4c0 3.5-2.3 5.6-5.5 6.5C4.8 13.6 2.5 11.5 2.5 8V4z"/><path d="M5.8 8l1.6 1.6 3-3.2"/></svg>',
+  play: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8v10.4c0 .8.9 1.3 1.6.9l8-5.2c.6-.4.6-1.4 0-1.8l-8-5.2c-.7-.4-1.6.1-1.6.9z"/></svg>',
+  stop: '<svg viewBox="0 0 16 16" fill="currentColor"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/></svg>',
+  trash: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4h11M6.5 2h3M4 4l.7 9.5a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L12 4M6.5 7v4.5M9.5 7v4.5"/></svg>',
+  fork: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="4" cy="3.5" r="1.8"/><circle cx="12" cy="3.5" r="1.8"/><circle cx="8" cy="12.5" r="1.8"/><path d="M4 5.3v1.2a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V5.3M8 8.5v2.2"/></svg>',
+  camera: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 5.5a1.5 1.5 0 0 1 1.5-1.5h2l1-1.5h4l1 1.5h2A1.5 1.5 0 0 1 14.5 5.5v7A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5z"/><circle cx="8" cy="9" r="2.6"/></svg>',
+  restore: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9L2.5 5.7"/><path d="M2.5 2.5v3.2h3.2"/></svg>',
+  refresh: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9l1.6 1.6"/><path d="M13.5 2.5v3.2h-3.2"/></svg>',
+  book: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 3A1.5 1.5 0 0 1 4 1.5h9.5v11H4a1.5 1.5 0 0 0-1.5 1.5z"/><path d="M2.5 3v11"/><path d="M4 12.5h9.5v2H4a1.5 1.5 0 0 1-1.5-1.5"/></svg>',
+  policy: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="1.5" width="11" height="13" rx="1.5"/><path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3"/></svg>',
+  rocket: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9.5 2.5c2-1.2 4-1 4-1s.2 2-1 4c-1 1.7-3 3.4-4.6 4.4L5 12.6l-1.6-1.6-1.6-1.6 2.7-2.9C5.5 5 7.6 3.4 9.5 2.5z"/><circle cx="10.2" cy="5.8" r="1.1"/><path d="M4 12l-1.5 1.5M6.5 13.5 5 12"/></svg>',
+  help: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M6.2 6.2A1.9 1.9 0 0 1 8 5c1 0 1.9.8 1.9 1.8 0 1.2-1.1 1.5-1.6 2.1-.2.3-.3.6-.3 1"/><circle cx="8" cy="11.8" r=".7" fill="currentColor" stroke="none"/></svg>',
+};
+function icon(name) {
+  return h('span', { class: 'icon', html: ICONS[name] || '', style: 'display:inline-flex;width:14px;height:14px' });
+}
+
+// ------------------------------------------------------- css helpers
+
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+
+// ------------------------------------------------------- status pill
+
+function statusPill(status) {
+  const s = String(status || 'unknown').toLowerCase();
+  let cls = 'stopped';
+  if (/run/.test(s)) cls = 'running';
+  else if (/crash|error|fail/.test(s)) cls = 'crashed';
+  else if (/creat|start|pend|pull|init/.test(s)) cls = 'pending';
+  return h('span', { class: `pill ${cls}` }, h('span', { class: 'dot' }), esc(status));
+}
+
+// ================================================================
+//  Data polling
+// ================================================================
+
+async function refreshStatus() {
+  try {
+    const d = await api('/api/status');
+    setCliStatus(!!d.installed, d.version);
+  } catch { setCliStatus(false); }
+}
+
+function setCliStatus(installed, version) {
+  state.cli = { installed, version: version || state.cli.version };
+  const dot = $('#cli-dot'), txt = $('#cli-text');
+  if (!dot) return;
+  dot.className = 'dot ' + (installed ? 'ok' : 'bad');
+  txt.textContent = installed ? `msb ${version || ''}`.trim() : 'msb not installed';
+}
+
+async function pollSandboxes() {
+  try {
+    const d = await api('/api/sandboxes');
+    const list = Array.isArray(d.sandboxes) ? d.sandboxes : [];
+    // lifecycle diffing -> event feed
+    const next = {};
+    for (const sb of list) {
+      const name = sbName(sb);
+      if (!name) continue;
+      next[name] = sbStatus(sb);
+      const prev = state.lastStatuses[name];
+      if (prev === undefined) pushEvent(`Sandbox ${name} appeared (${sbStatus(sb)})`, 'info');
+      else if (prev !== sbStatus(sb)) pushEvent(`${name}: ${prev} → ${sbStatus(sb)}`, sbStatus(sb));
+    }
+    for (const name of Object.keys(state.lastStatuses)) {
+      if (!(name in next)) pushEvent(`Sandbox ${name} removed`, 'warn');
+    }
+    state.lastStatuses = next;
+    state.sandboxes = list;
+    renderNavBadges();
+    if (state.view === 'dashboard') renderDashboardLive();
+    if (state.view === 'sandboxes') renderSandboxTable();
+    if (state.drawer) {
+      const sb = list.find((s) => sbName(s) === state.drawer.name);
+      if (!sb) closeDrawer();
+      else updateDrawerHeaderStatus(sb);
+    }
+  } catch (e) {
+    if (e.status !== 503) console.warn('pollSandboxes', e.message);
+  }
+}
+
+async function pollMetrics() {
+  const running = state.sandboxes.filter(isRunning);
+  if (!running.length) { state.aggBuf = []; return; }
+  let aggCpu = 0, aggMem = 0, aggLimit = 0, count = 0;
+  await Promise.all(running.map(async (sb) => {
+    const name = sbName(sb);
+    try {
+      const d = await api(`/api/sandboxes/${encodeURIComponent(name)}/metrics`);
+      const m = d.metrics;
+      if (!m) return;
+      const buf = state.metrics[name] || (state.metrics[name] = []);
+      buf.push({
+        t: Date.now(),
+        cpu: num(pick(m, 'cpu_percent')),
+        mem: num(pick(m, 'memory_bytes')),
+        memLimit: num(pick(m, 'memory_limit_bytes')),
+        rx: num(pick(m, 'net_rx_bytes')),
+        tx: num(pick(m, 'net_tx_bytes')),
+        dr: num(pick(m, 'disk_read_bytes')),
+        dw: num(pick(m, 'disk_write_bytes')),
+        up: num(pick(m, 'uptime_secs')),
+      });
+      if (buf.length > 120) buf.splice(0, buf.length - 120);
+      if (buf[0].cpu != null) { aggCpu += buf[buf.length - 1].cpu; aggMem += buf[buf.length - 1].mem; aggLimit += buf[buf.length - 1].memLimit || 0; count++; }
+    } catch { /* sandbox may have stopped */ }
+  }));
+  if (count > 0) {
+    state.aggBuf.push({ t: Date.now(), cpu: aggCpu, mem: aggMem, memLimit: aggLimit });
+    if (state.aggBuf.length > 120) state.aggBuf.splice(0, state.aggBuf.length - 120);
+    if (state.view === 'dashboard') renderAggCharts();
+  }
+  // drawer metrics
+  if (state.drawer && state.drawer.tab === 'metrics') renderMetricsTab(true);
+  else if (state.drawer && state.drawer.tab === 'overview') renderOverviewLive();
+}
+
+// Live metrics block on the sandbox drawer Overview tab.
+function renderOverviewLive() {
+  const el = document.getElementById('ov-live');
+  if (!el || !state.drawer) return;
+  const buf = state.metrics[state.drawer.name] || [];
+  const last = buf[buf.length - 1];
+  if (!last) {
+    el.innerHTML = '';
+    el.appendChild(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }), 'Waiting for metrics sample…'));
+    return;
+  }
+  const prev = buf[buf.length - 2];
+  const rate = (k) => (last[k] != null && prev && last[k] != null && prev[k] != null && last.t > prev.t
+    ? Math.max(0, (last[k] - prev[k]) / ((last.t - prev.t) / 1000))
+    : null);
+  const fmtRate = (v) => (v == null ? '—' : v < 1024 ? `${v.toFixed(0)} B/s` : fmtBytes(v) + '/s');
+  const tile = (label, val, sub) => h('div', { class: 'live-stat' },
+    h('div', { class: 'live-stat-val' }, val),
+    h('div', { class: 'live-stat-label' }, label, sub ? h('span', { class: 'faint' }, ` ${sub}`) : null),
+  );
+  el.innerHTML = '';
+  el.appendChild(h('div', { class: 'live-stats' },
+    tile('CPU', last.cpu != null ? last.cpu.toFixed(1) + '%' : '—'),
+    tile('Memory', last.mem != null ? fmtBytes(last.mem) : '—', last.memLimit ? `/ ${fmtBytes(last.memLimit)}` : null),
+    tile('Net ↓', fmtRate(rate('rx'))),
+    tile('Net ↑', fmtRate(rate('tx'))),
+    tile('Disk read', fmtRate(rate('dr'))),
+    tile('Disk write', fmtRate(rate('dw'))),
+  ));
+  if (last.up != null) {
+    el.appendChild(h('div', { class: 'faint small', style: 'margin-top:8px' },
+      `uptime ${Math.floor(last.up / 60)}m ${Math.floor(last.up % 60)}s · state: ${state.sandboxes.find((s) => sbName(s) === state.drawer.name) ? sbStatus(state.sandboxes.find((s) => sbName(s) === state.drawer.name)) : 'unknown'}`));
+  }
+}
+
+function num(v) { const n = Number(v); return isNaN(n) ? null : n; }
+
+// per-second rates from cumulative counters
+function rates(buf) {
+  const out = { rxBps: [], txBps: [], drBps: [], dwBps: [] };
+  for (let i = 0; i < buf.length; i++) {
+    const cur = buf[i], prev = buf[i - 1];
+    if (!prev || !cur || !prev.t || cur.t <= prev.t) { out.rxBps.push(null); out.txBps.push(null); out.drBps.push(null); out.dwBps.push(null); continue; }
+    const dt = (cur.t - prev.t) / 1000;
+    const rate = (a, b) => (a != null && b != null && a >= b) ? (a - b) / dt : null;
+    out.rxBps.push(rate(cur.rx, prev.rx));
+    out.txBps.push(rate(cur.tx, prev.tx));
+    out.drBps.push(rate(cur.dr, prev.dr));
+    out.dwBps.push(rate(cur.dw, prev.dw));
+  }
+  return out;
+}
+
+async function pollImages() {
+  try {
+    const d = await api('/api/images');
+    state.images = Array.isArray(d.images) ? d.images : [];
+  } catch { /* 503 handled globally */ }
+}
+
+async function pollSnapshots() {
+  try {
+    const d = await api('/api/snapshots');
+    state.snapshots = Array.isArray(d.snapshots) ? d.snapshots : [];
+    renderNavBadges();
+    if (state.view === 'snapshots') renderSnapshots();
+  } catch { /* ignore */ }
+}
+
+async function pollNetPolicies() {
+  try {
+    const d = await api('/api/net-policies');
+    state.netPolicies = d.policies || {};
+  } catch { /* ignore */ }
+}
+
+async function pollPolicies() {
+  try {
+    const d = await api('/api/policies');
+    state.policies = d.policies || {};
+    state.bindings = d.bindings || {};
+  } catch { /* ignore */ }
+}
+
+async function pollAudit() {
+  if (state.view !== 'security') return;
+  try {
+    const d = await api('/api/audit?limit=100');
+    const tbody = $('#audit-body');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+    for (const e of (d.entries || [])) {
+      tbody.appendChild(h('tr', {},
+        h('td', { class: 'nowrap' }, timeHM(new Date(e.ts))),
+        h('td', {}, h('span', { class: e.ok ? 'pill running' : 'pill crashed' }, esc(e.ok ? 'ok' : `exit ${e.exitCode ?? '?'}`))),
+        h('td', {}, esc(e.action)),
+        h('td', { class: 'audit-args', title: esc((e.args || []).join(' ')) }, esc((e.args || []).join(' '))),
+        h('td', { class: 'nowrap faint' }, e.durationMs != null ? `${e.durationMs}ms` : ''),
+      ));
+    }
+    if (!(d.entries || []).length) tbody.appendChild(h('tr', {}, h('td', { colspan: 5, class: 'faint' }, 'No mutating operations recorded yet.')));
+  } catch { /* ignore */ }
+}
+
+// ================================================================
+//  Router / shell
+// ================================================================
+
+const VIEWS = [
+  { id: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
+  { id: 'sandboxes', label: 'Sandboxes', icon: 'sandbox' },
+  { id: 'images', label: 'Images', icon: 'image' },
+  { id: 'snapshots', label: 'Snapshots', icon: 'snapshot' },
+  { id: 'policies', label: 'Policies', icon: 'policy' },
+  { id: 'security', label: 'Security', icon: 'security' },
+];
+
+// Help section: onboarding, runbooks, FAQ — grouped under one nav label.
+const HELP_VIEWS = [
+  { id: 'getstarted', label: 'Get started', icon: 'rocket' },
+  { id: 'guides', label: 'Guides', icon: 'book' },
+  { id: 'faq', label: 'FAQ', icon: 'help' },
+];
+
+function renderNav() {
+  const nav = $('#nav');
+  nav.innerHTML = '';
+  for (const v of VIEWS) {
+    nav.appendChild(h('button', {
+      class: 'nav-item' + (state.view === v.id ? ' active' : ''),
+      onclick: () => setView(v.id),
+    }, icon(v.icon), v.label, h('span', { class: 'nav-badge hidden', 'data-badge': v.id })));
+  }
+  nav.appendChild(h('div', { class: 'nav-section' }, 'Help'));
+  for (const v of HELP_VIEWS) {
+    nav.appendChild(h('button', {
+      class: 'nav-item nav-sub' + (state.view === v.id ? ' active' : ''),
+      onclick: () => setView(v.id),
+    }, icon(v.icon), v.label));
+  }
+  renderNavBadges();
+}
+
+function renderNavBadges() {
+  const counts = {
+    sandboxes: state.sandboxes.length,
+    images: state.images.length,
+    snapshots: state.snapshots.length,
+  };
+  for (const el of document.querySelectorAll('[data-badge]')) {
+    const n = counts[el.dataset.badge];
+    el.classList.toggle('hidden', !n);
+    if (n) el.textContent = n;
+  }
+}
+
+function setView(view) {
+  state.view = view;
+  stopViewTimers();
+  renderNav();
+  const main = $('#main');
+  main.innerHTML = '';
+  if (view === 'dashboard') renderDashboard(main);
+  else if (view === 'sandboxes') renderSandboxes(main);
+  else if (view === 'images') renderImages(main);
+  else if (view === 'snapshots') renderSnapshots(main);
+  else if (view === 'policies') renderPolicies(main);
+  else if (view === 'security') renderSecurity(main);
+  else if (view === 'getstarted') renderGetStarted(main);
+  else if (view === 'guides') renderGuides(main);
+  else if (view === 'faq') renderFaq(main);
+}
+
+function viewHeader(title, sub, ...actions) {
+  return h('div', { class: 'view-header' },
+    h('h1', {}, title),
+    sub ? h('span', { class: 'sub' }, sub) : null,
+    h('span', { class: 'spacer' }),
+    ...actions,
+  );
+}
+
+let viewTimer = null;
+function stopViewTimers() { if (viewTimer) { clearInterval(viewTimer); viewTimer = null; } }
+
+// ================================================================
+//  Dashboard
+// ================================================================
+
+function renderDashboard(main) {
+  main.appendChild(viewHeader('Dashboard', 'overview of your microsandbox install',
+    h('button', { class: 'btn', onclick: () => { pollSandboxes(); pollImages(); pollSnapshots(); } }, icon('refresh'), 'Refresh'),
+    h('button', { class: 'btn primary', onclick: () => openCreateSlideOver() }, '+ New sandbox'),
+  ));
+
+  // stat cards
+  const cards = h('div', { class: 'card-grid section', id: 'dash-cards' });
+  main.appendChild(cards);
+  renderDashCards();
+
+  // aggregate charts + activity
+  const grid = h('div', { class: 'two-col section' });
+  const chartPanel = h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Aggregate resource usage', h('span', { class: 'spacer' }), h('span', { class: 'faint small', id: 'dash-running' })),
+    h('div', { class: 'small muted', style: 'margin-bottom:4px' }, 'CPU — total % across running sandboxes'),
+    h('canvas', { id: 'dash-cpu' }),
+    h('div', { class: 'small muted', style: 'margin:10px 0 4px' }, 'Memory — total in use'),
+    h('canvas', { id: 'dash-mem' }),
+    h('div', { class: 'faint small', style: 'margin-top:8px' }, 'Sampled every 5s while sandboxes run · rolling 10-minute window'),
+  );
+  const activityPanel = h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Activity', h('span', { class: 'spacer' }),
+      h('button', { class: 'btn ghost sm', onclick: () => { state.events = []; try { localStorage.removeItem('msbui.events'); } catch {} renderActivityFeed(); } }, 'Clear')),
+    h('div', { class: 'feed', id: 'activity-feed' }),
+  );
+  grid.appendChild(chartPanel);
+  grid.appendChild(activityPanel);
+  main.appendChild(grid);
+  renderActivityFeed();
+
+  // quick actions
+  const qa = h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Quick actions'),
+    h('div', { class: 'form-row' },
+      h('div', { class: 'field' },
+        h('label', {}, 'Pull an image'),
+        h('div', { class: 'flex' },
+          h('input', { class: 'input mono', id: 'qa-pull', placeholder: 'e.g. alpine, python, ghcr.io/org/img:tag' }),
+          h('button', { class: 'btn', onclick: quickPull }, 'Pull'),
+        ),
+        h('span', { class: 'form-hint' }, 'Private registries need credentials stored under Security → Registry credentials'),
+      ),
+      h('div', { class: 'field' },
+        h('label', {}, 'Sandbox examples'),
+        h('div', { class: 'flex wrap' },
+          h('button', { class: 'btn sm', onclick: () => openCreateSlideOver({ image: 'ubuntu' }) }, 'ubuntu — general purpose'),
+          h('button', { class: 'btn sm', onclick: () => openCreateSlideOver({ image: 'python' }) }, 'python — has python3'),
+          h('button', { class: 'btn sm', onclick: () => openCreateSlideOver({ image: 'alpine' }) }, 'alpine — minimal'),
+        ),
+        h('span', { class: 'form-hint' }, 'Base ubuntu has no python3 — use the python image for Python work'),
+      ),
+    ),
+    h('div', { id: 'qa-msg' }),
+  );
+  main.appendChild(qa);
+
+  renderAggCharts();
+  viewTimer = setInterval(renderDashCards, 5000);
+}
+
+function renderDashCards() {
+  const el = $('#dash-cards');
+  if (!el) return;
+  const sbs = state.sandboxes;
+  const running = sbs.filter(isRunning).length;
+  const stopped = sbs.filter(isStopped).length;
+  const other = sbs.length - running - stopped;
+  const last = state.aggBuf[state.aggBuf.length - 1];
+  const imgBytes = state.images.reduce((a, im) => a + (Number(pick(im, 'size_bytes')) || 0), 0);
+  // dedupe image sizes by digest for a truer footprint
+  const seen = new Set(); let uniqueBytes = 0;
+  for (const im of state.images) {
+    const dig = pick(im, 'digest');
+    if (dig && seen.has(dig)) continue;
+    if (dig) seen.add(dig);
+    uniqueBytes += Number(pick(im, 'size_bytes')) || 0;
+  }
+  el.innerHTML = '';
+  el.appendChild(statCard('Sandboxes', sbs.length, `${running} running · ${stopped} stopped${other ? ` · ${other} other` : ''}`, () => setView('sandboxes')));
+  el.appendChild(statCard('CPU (running)', last && last.cpu != null ? last.cpu.toFixed(0) + '%' : '—', 'total across sandboxes'));
+  el.appendChild(statCard('Memory (running)', last && last.mem != null ? fmtBytes(last.mem) : '—', last && last.memLimit ? `of ${fmtBytes(last.memLimit)} allocated` : ''));
+  el.appendChild(statCard('Images', state.images.length, `${fmtBytes(uniqueBytes)} on disk (deduped)`));
+  el.appendChild(statCard('Snapshots', state.snapshots.length, `${state.snapshots.reduce((a, g) => a + (Number(pick(g, 'count')) || 0), 0)} checkpoints`));
+}
+
+function statCard(label, value, hint, onclick) {
+  return h('div', { class: 'card' + (onclick ? ' clickable' : ''), onclick },
+    h('div', { class: 'label' }, label),
+    h('div', { class: 'value' }, String(value)),
+    hint ? h('div', { class: 'hint' }, hint) : null,
+  );
+}
+
+function renderAggCharts() {
+  const cpuC = $('#dash-cpu'), memC = $('#dash-mem');
+  if (!cpuC || !memC) return;
+  const buf = state.aggBuf;
+  drawChart(cpuC, {
+    height: 120,
+    series: [{ data: buf.map((s) => s.cpu), color: cssVar('--accent', '#6e8efb'), fill: true }],
+    yFormat: (v) => v.toFixed(0) + '%',
+  });
+  drawChart(memC, {
+    height: 120,
+    series: [{ data: buf.map((s) => s.mem / 1048576), color: cssVar('--purple', '#bc8cff'), fill: true }],
+    yFormat: (v) => v.toFixed(0) + 'MB',
+  });
+  const runEl = $('#dash-running');
+  if (runEl) {
+    const n = state.sandboxes.filter(isRunning).length;
+    runEl.textContent = n ? `${n} running` : 'nothing running';
+  }
+}
+
+function renderActivityFeed() {
+  const feed = $('#activity-feed');
+  if (!feed) return;
+  feed.innerHTML = '';
+  if (!state.events.length) {
+    feed.appendChild(h('div', { class: 'faint small', style: 'padding:12px 4px' }, 'No lifecycle activity observed yet. Events appear as sandboxes start, stop, crash or are removed.'));
+    return;
+  }
+  for (const ev of state.events.slice(0, 60)) {
+    feed.appendChild(h('div', { class: 'feed-item' },
+      h('span', { class: 'feed-time' }, timeHM(new Date(ev.ts))),
+      h('span', { class: 'feed-body', html: ev.text }),
+    ));
+  }
+}
+
+async function quickPull() {
+  const input = $('#qa-pull');
+  const ref = (input.value || '').trim();
+  const msg = $('#qa-msg');
+  if (!ref) return;
+  msg.innerHTML = '';
+  try {
+    msg.appendChild(h('div', { class: 'msg info' }, `Pulling ${ref}… (large images can take a while)`));
+    const d = await api('/api/pull', { method: 'POST', body: { ref } });
+    msg.innerHTML = '';
+    toast(`Pulled ${ref}`, 'ok');
+    input.value = '';
+    pollImages();
+    pushEvent(`Image pulled: ${esc(ref)}`, 'info');
+  } catch (e) {
+    msg.innerHTML = '';
+    msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+  }
+}
+
+// ================================================================
+//  Sandboxes view
+// ================================================================
+
+function renderSandboxes(main) {
+  main.appendChild(viewHeader('Sandboxes', 'microVM lifecycle management',
+    h('button', { class: 'btn', onclick: () => pollSandboxes() }, icon('refresh'), 'Refresh'),
+    h('button', { class: 'btn primary', onclick: () => openCreateSlideOver() }, '+ New sandbox'),
+  ));
+  const panel = h('div', { class: 'panel' }, h('div', { id: 'sb-table-wrap' }));
+  main.appendChild(panel);
+  renderSandboxTable();
+}
+
+function renderSandboxTable() {
+  const wrap = $('#sb-table-wrap');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  if (!state.sandboxes.length) {
+    wrap.appendChild(h('div', { class: 'empty' },
+      h('div', { class: 'big' }, '◻'),
+      'No sandboxes yet. Create one to get started — it boots a hardware-virtualized microVM on this host.',
+    ));
+    return;
+  }
+  const table = h('table', { class: 'table' });
+  table.appendChild(h('thead', {}, h('tr', {},
+    h('th', {}, 'Name'), h('th', {}, 'Image'), h('th', {}, 'Status'), h('th', {}, 'Created'), h('th', { style: 'text-align:right' }, 'Actions'),
+  )));
+  const tbody = h('tbody');
+  for (const sb of state.sandboxes) {
+    const name = sbName(sb);
+    const running = isRunning(sb);
+    tbody.appendChild(h('tr', {},
+      h('td', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); openDrawer(name, 'overview'); } }, esc(name))),
+      h('td', { class: 'mono' }, esc(sbImage(sb) || '—')),
+      h('td', {}, statusPill(sbStatus(sb))),
+      h('td', { class: 'muted small nowrap' }, timeAgo(pick(sb, 'created_at'))),
+      h('td', {}, h('div', { class: 'row-actions' },
+        running
+          ? h('button', { class: 'btn sm', onclick: (e) => sandboxAction(e.target.closest('button'), sb, 'stop') }, icon('stop'), 'Stop')
+          : h('button', { class: 'btn sm', onclick: (e) => sandboxAction(e.target.closest('button'), sb, 'start') }, icon('play'), 'Start'),
+        running ? h('button', { class: 'btn sm', onclick: () => openForkSlideOver(name) }, icon('fork'), 'Fork') : null,
+        h('button', {
+          class: 'btn sm danger',
+          onclick: (e) => {
+            const btn = e.target.closest('button');
+            if (running) {
+              confirmAction(btn, 'Stop + remove?', () => sandboxAction(btn, sb, 'remove', true));
+            } else {
+              confirmAction(btn, 'Remove?', () => sandboxAction(btn, sb, 'remove', false));
+            }
+          },
+        }, icon('trash')),
+      )),
+    ));
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+async function sandboxAction(btn, sb, action, force = false) {
+  const name = sbName(sb);
+  setBusy(btn, true, action === 'start' ? 'Starting…' : action === 'stop' ? 'Stopping…' : 'Removing…');
+  try {
+    await api(`/api/sandboxes/${encodeURIComponent(name)}/${action}`, { method: 'POST', body: force ? { force: true } : {} });
+    toast(`${name} ${action === 'remove' ? 'removed' : action + 'ped'}`, 'ok');
+    pushEvent(`UI: ${action} ${esc(name)}${force && action === 'remove' ? ' (stop + remove)' : ''}`, 'info');
+  } catch (e) {
+    toast(`${action} ${name} failed: ${e.message}`, 'error', 8000);
+  } finally {
+    setBusy(btn, false);
+    pollSandboxes();
+  }
+}
+
+// ------------------------------------------------------- create slideover
+
+function openCreateSlideOver(prefill = {}) {
+  const sov = $('#slideover');
+  sov.classList.remove('hidden');
+  sov.innerHTML = '';
+  let policyMode = 'open';
+
+  const domainsArea = h('textarea', { class: 'input mono', rows: 4, placeholder: 'api.github.com\n*.python.org', disabled: true });
+  const chipsWrap = h('div', { class: 'radio-row' });
+  const renderChips = () => {
+    chipsWrap.innerHTML = '';
+    for (const mode of ['open', 'allowlist', 'deny']) {
+      chipsWrap.appendChild(h('button', {
+        class: 'radio-chip' + (policyMode === mode ? ' on' : ''),
+        onclick: () => { policyMode = mode; renderChips(); domainsArea.disabled = policyMode !== 'allowlist'; },
+      }, mode === 'open' ? 'Open (default)' : mode === 'allowlist' ? 'URL allow-list' : 'No network'));
+    }
+  };
+  renderChips();
+
+  const nameInput = h('input', { class: 'input mono', placeholder: 'auto-generated if blank', value: prefill.name || '' });
+  const imgInput = h('input', { class: 'input mono', list: 'img-datalist', placeholder: 'ubuntu', value: prefill.image || '' });
+  const dl = h('datalist', { id: 'img-datalist' });
+  for (const im of state.images) {
+    const ref = pick(im, 'reference');
+    if (ref && !ref.includes('@')) dl.appendChild(h('option', { value: ref }));
+  }
+  const secSelect = h('select', { class: 'input' },
+    h('option', { value: 'default' }, 'default'),
+    h('option', { value: 'restricted' }, 'restricted'),
+  );
+  const cpusInput = h('input', { class: 'input', type: 'number', min: 1, placeholder: '1' });
+  const memInput = h('input', { class: 'input', placeholder: 'e.g. 512M, 1G' });
+  const msg = h('div');
+
+  const polSelect = h('select', { class: 'input' }, h('option', { value: '' }, 'No policy — use ad-hoc settings below'));
+  for (const p of Object.values(state.policies).sort((a, b) => a.id.localeCompare(b.id))) {
+    polSelect.appendChild(h('option', { value: p.id }, `${p.id}${p.label ? ' — ' + p.label : ''}`));
+  }
+  const polHintEl = h('span', { class: 'form-hint', style: 'margin-top:6px' }, 'A policy bundles egress rules, tool rules and limits. Egress/limits are fixed at create time; tool rules apply immediately via this UI\u2019s exec gateway. An explicit name is required so the binding can be recorded.');
+  const netField = h('div', { class: 'field' }, h('label', {}, 'Network'), chipsWrap,
+    h('span', { class: 'form-hint', style: 'margin-top:6px' }, policyHint(policyMode)));
+  const domainsField = h('div', { class: 'field' }, h('label', {}, 'Allowed domains (one per line; *.suffix supported)'), domainsArea);
+  const limitsRow = h('div', { class: 'form-row' },
+    h('div', { class: 'field' }, h('label', {}, 'vCPUs'), cpusInput),
+    h('div', { class: 'field' }, h('label', {}, 'Memory'), memInput),
+    h('div', { class: 'field' }, h('label', {}, 'Security profile'), secSelect),
+  );
+  const applyPolicySelection = () => {
+    const on = !!polSelect.value;
+    for (const el of [netField, domainsField]) el.style.opacity = on ? '.4' : '';
+    cpusInput.disabled = on;
+    memInput.disabled = on;
+  };
+  polSelect.addEventListener('change', applyPolicySelection);
+
+  const existing = prefill.name && state.netPolicies[prefill.name];
+  const submit = async (btn) => {
+    setBusy(btn, true, 'Creating…');
+    msg.innerHTML = '';
+    try {
+      const body = { image: imgInput.value.trim() };
+      if (nameInput.value.trim()) body.name = nameInput.value.trim();
+      if (polSelect.value) {
+        if (!body.name) throw new Error('An explicit name is required when applying a policy (the binding is recorded per sandbox name)');
+        body.policyId = polSelect.value;
+      } else if (policyMode !== 'open') {
+        body.netPolicy = policyMode;
+        body.domains = domainsArea.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+        if (policyMode === 'allowlist' && !body.domains.length) throw new Error('Allow-list mode needs at least one domain');
+      }
+      if (secSelect.value !== 'default') body.security = secSelect.value;
+      if (cpusInput.value) body.cpus = Number(cpusInput.value);
+      if (memInput.value.trim()) body.memory = memInput.value.trim();
+      const d = await api('/api/sandboxes', { method: 'POST', body });
+      sov.classList.add('hidden');
+      toast(`Sandbox created${d.appliedPolicy && d.appliedPolicy !== 'open' ? ` (policy: ${d.appliedPolicy})` : ''}`, 'ok');
+      pushEvent(`UI: created sandbox ${esc(body.name || '(auto)')}`, 'info');
+      pollSandboxes();
+    } catch (e) {
+      msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+    } finally {
+      setBusy(btn, false);
+    }
+  };
+
+  sov.appendChild(h('h2', {}, 'New sandbox'));
+  if (existing) {
+    sov.appendChild(h('div', { class: 'msg info' }, `A stored network policy (${existing.mode}) exists for this name — leave policy on Open to reuse it, or pick another.`));
+    if (existing.mode !== 'open' && !prefill.image) { /* no-op */ }
+  }
+  sov.appendChild(h('div', { class: 'field' }, h('label', {}, 'Name'), nameInput));
+  sov.appendChild(h('div', { class: 'field' }, h('label', {}, 'Image'), imgInput, dl));
+  sov.appendChild(h('div', { class: 'field' }, h('label', {}, 'Policy'), polSelect, polHintEl));
+  sov.appendChild(netField);
+  sov.appendChild(domainsField);
+  sov.appendChild(limitsRow);
+  sov.appendChild(msg);
+  sov.appendChild(h('div', { class: 'slideover-actions' },
+    h('button', { class: 'btn primary', onclick: (e) => submit(e.target) }, 'Create & boot'),
+    h('button', { class: 'btn ghost', onclick: () => sov.classList.add('hidden') }, 'Cancel'),
+  ));
+  imgInput.focus();
+}
+
+function policyHint(mode) {
+  if (mode === 'open') return 'Default microsandbox networking: unrestricted egress (subject to CLI defaults).';
+  if (mode === 'deny') return 'All network disabled (--no-net). The sandbox cannot reach DNS, the internet, or the host network.';
+  return 'Default-deny egress; only DNS and the listed domains are reachable. Enforced natively by the microVM network stack (TLS-SNI + DNS classification).';
+}
+
+function openForkSlideOver(name) {
+  const sov = $('#slideover');
+  sov.classList.remove('hidden');
+  sov.innerHTML = '';
+  const nameInput = h('input', { class: 'input mono', placeholder: 'child sandbox name' });
+  const inheritChk = h('input', { type: 'checkbox' });
+  const msg = h('div');
+  sov.appendChild(h('h2', {}, `Fork ${esc(name)}`));
+  sov.appendChild(h('div', { class: 'msg info small' }, 'Fork creates a copy-on-write child of the running sandbox. It is not a durable snapshot — it lives as long as the parent session context allows. For durable state use Snapshots.'));
+  sov.appendChild(h('div', { class: 'field' }, h('label', {}, 'New sandbox name'), nameInput));
+  sov.appendChild(h('label', { class: 'small', style: 'display:flex;gap:8px;align-items:flex-start;margin:8px 0' },
+    inheritChk,
+    h('span', { class: 'muted' }, 'Inherit host-backed resources (', h('span', { class: 'mono' }, '--dangerously-inherit-resources'), '). Required when the source has a URL allow-list / network policy; the child will share the host gateway resource.'),
+  ));
+  sov.appendChild(msg);
+  sov.appendChild(h('div', { class: 'slideover-actions' },
+    h('button', {
+      class: 'btn primary',
+      onclick: async (e) => {
+        const btn = e.target;
+        setBusy(btn, true, 'Forking…');
+        try {
+          const fbody = { name: nameInput.value.trim() };
+          if (inheritChk.checked) fbody.inheritResources = true;
+          await api(`/api/sandboxes/${encodeURIComponent(name)}/fork`, { method: 'POST', body: fbody });
+          toast(`Forked ${name}`, 'ok');
+          pushEvent(`UI: forked ${esc(name)}`, 'info');
+          sov.classList.add('hidden');
+          pollSandboxes();
+        } catch (err) {
+          msg.appendChild(h('div', { class: 'msg error' }, esc(err.message)));
+        } finally { setBusy(btn, false); }
+      },
+    }, 'Fork'),
+    h('button', { class: 'btn ghost', onclick: () => sov.classList.add('hidden') }, 'Cancel'),
+  ));
+}
+
+// ================================================================
+//  Policies view (enterprise policy objects)
+// ================================================================
+
+function enforcePill(kind) {
+  if (kind === 'native') return h('span', { class: 'pill running', title: 'Enforced natively by the microVM stack at sandbox creation' }, 'native');
+  return h('span', { class: 'pill warn', title: 'Enforced by this UI only — running msb directly in a terminal bypasses it' }, 'UI-enforced');
+}
+
+function egressSummary(p) {
+  const eg = p.egress || { mode: 'open' };
+  if (eg.mode === 'deny') return 'network off';
+  if (eg.mode === 'allowlist') return `allow-list (${(eg.domains || []).length})`;
+  return 'open';
+}
+
+function renderPolicies(main) {
+  main.appendChild(viewHeader('Policies', 'reusable rule sets applied at sandbox creation',
+    h('button', { class: 'btn', onclick: () => { pollPolicies().then(() => renderPolicies($('#main'))); } }, icon('refresh'), 'Refresh'),
+    h('button', { class: 'btn primary', onclick: () => openPolicySlideOver() }, 'New policy'),
+  ));
+
+  main.appendChild(h('div', { class: 'msg info small', style: 'margin-bottom:12px' },
+    'Egress rules and resource limits map to real CLI flags and are enforced natively by the microVM at ',
+    h('strong', {}, 'create time'),
+    '. msb has no native command allow-list, so tool rules are enforced at this UI\u2019s exec gateway only — running ',
+    h('span', { class: 'mono' }, 'msb exec'),
+    ' in a terminal bypasses them. Network and limits cannot change on a live sandbox: edits to a bound policy show ',
+    h('em', {}, 'requires recreate'),
+    ' on the sandbox instead of being silently ignored.',
+  ));
+
+  main.appendChild(h('div', { id: 'policy-list' }));
+
+  // bindings
+  const bindPanel = h('div', { class: 'panel', style: 'margin-top:12px' },
+    h('div', { class: 'panel-title' }, 'Sandbox bindings'),
+    h('div', { id: 'policy-bindings' }),
+  );
+  main.appendChild(bindPanel);
+  renderPolicyList();
+}
+
+function renderPolicyList() {
+  const wrap = $('#policy-list');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const policies = Object.values(state.policies);
+  if (!policies.length) {
+    wrap.appendChild(h('div', { class: 'panel' }, h('div', { class: 'empty-state' },
+      h('div', {}, 'No policies yet.'),
+      h('div', { class: 'muted small' }, 'Create a policy to bundle egress rules, tool rules and resource limits, then apply it when creating a sandbox.'),
+    )));
+  }
+  for (const p of policies) {
+    const boundNames = Object.entries(state.bindings).filter(([, b]) => b.policyId === p.id).map(([n]) => n);
+    wrap.appendChild(h('div', { class: 'panel', style: 'margin-bottom:10px' },
+      h('div', { class: 'flex wrap', style: 'align-items:center;gap:10px;margin-bottom:8px' },
+        h('span', { class: 'mono', style: 'font-weight:600;font-size:14px' }, esc(p.id)),
+        p.label ? h('span', { class: 'muted small' }, esc(p.label)) : null,
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn sm', onclick: () => openPolicySlideOver(p) }, 'Edit'),
+        h('button', {
+          class: 'btn sm danger',
+          onclick: (e) => {
+            const btn = e.target.closest('button');
+            confirmAction(btn, boundNames.length ? `Remove policy (unbind ${boundNames.length} sandbox(es))?` : 'Remove policy?', async () => {
+              try {
+                await api(`/api/policies/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+                toast(`Policy ${p.id} removed`, 'ok');
+                await pollPolicies();
+                renderPolicyList(); renderPolicyBindings();
+              } catch (err) { toast(err.message, 'error', 8000); }
+            });
+          },
+        }, icon('trash')),
+      ),
+      h('div', { class: 'grid-3 small' },
+        h('div', {}, h('span', { class: 'faint' }, 'Egress '), enforcePill('native'), h('div', { class: 'mono', style: 'margin-top:4px' }, esc(egressSummary(p)))),
+        h('div', {}, h('span', { class: 'faint' }, 'Tools '), p.tools && p.tools.mode !== 'off' ? enforcePill('ui') : h('span', { class: 'faint' }, 'off'),
+          h('div', { class: 'mono', style: 'margin-top:4px' }, p.tools && p.tools.mode !== 'off' ? esc(`${p.tools.mode}: ${(p.tools.commands || []).join(', ')}`) : 'no command rules')),
+        h('div', {}, h('span', { class: 'faint' }, 'Limits '), enforcePill('native'),
+          h('div', { class: 'mono', style: 'margin-top:4px' }, p.limits && (p.limits.cpus || p.limits.memory) ? esc(`${p.limits.cpus || '?'} vCPU / ${p.limits.memory || '?'}`) : 'unconstrained')),
+      ),
+      boundNames.length
+        ? h('div', { class: 'small muted', style: 'margin-top:8px' }, 'Applied to: ', boundNames.map((n) => h('span', { class: 'mono' }, n)).reduce((a, el, i) => (i ? [a, ', ', el] : [el]), null))
+        : null,
+    ));
+  }
+  renderPolicyBindings();
+}
+
+function renderPolicyBindings() {
+  const wrap = $('#policy-bindings');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const entries = Object.entries(state.bindings);
+  if (!entries.length) {
+    wrap.appendChild(h('div', { class: 'faint small' }, 'No sandboxes are bound to a policy yet. Pick a policy in the New sandbox form.'));
+    return;
+  }
+  const table = h('table', { class: 'table' },
+    h('thead', {}, h('tr', {}, h('th', {}, 'Sandbox'), h('th', {}, 'Policy'), h('th', {}, 'Bound'), h('th', {}, ''))),
+    h('tbody'),
+  );
+  const tbody = table.querySelector('tbody');
+  for (const [name, b] of entries) {
+    const pol = state.policies[b.policyId];
+    tbody.appendChild(h('tr', {},
+      h('td', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); openDrawer(name, 'overview'); } }, esc(name))),
+      h('td', {}, pol ? h('span', { class: 'mono' }, esc(b.policyId)) : h('span', { class: 'pill warn' }, `${b.policyId} (missing)`)),
+      h('td', { class: 'muted small' }, timeAgo(b.boundAt)),
+      h('td', {}, h('button', { class: 'btn sm', onclick: () => openDrawer(name, 'overview') }, 'Details')),
+    ));
+  }
+  wrap.appendChild(table);
+}
+
+function openPolicySlideOver(existing = null) {
+  const sov = $('#slideover');
+  sov.classList.remove('hidden');
+  sov.innerHTML = '';
+  const isEdit = !!existing;
+  const p = existing || { id: '', label: '', egress: { mode: 'open', domains: [] }, tools: { mode: 'off', commands: [] }, limits: { cpus: null, memory: null } };
+  let egMode = p.egress.mode || 'open';
+  let toolMode = p.tools.mode || 'off';
+
+  const idInput = h('input', { class: 'input mono', placeholder: 'strict-prod', value: p.id, disabled: isEdit });
+  const labelInput = h('input', { class: 'input', placeholder: 'what is this policy for?', value: p.label || '' });
+  const domArea = h('textarea', { class: 'input mono', rows: 3, placeholder: 'api.github.com\n*.python.org', disabled: egMode !== 'allowlist' }, (p.egress.domains || []).join('\n'));
+  const cmdArea = h('textarea', { class: 'input mono', rows: 3, placeholder: 'python\npip\nsh', disabled: toolMode === 'off' }, (p.tools.commands || []).join('\n'));
+  const cpusInput = h('input', { class: 'input', type: 'number', min: 1, max: 64, placeholder: '1', value: p.limits.cpus != null ? String(p.limits.cpus) : '' });
+  const memInput = h('input', { class: 'input', placeholder: '512M / 1G', value: p.limits.memory || '' });
+  const msg = h('div');
+
+  const egChips = h('div', { class: 'radio-row' });
+  const renderEgChips = () => {
+    egChips.innerHTML = '';
+    for (const mode of ['open', 'allowlist', 'deny']) {
+      egChips.appendChild(h('button', {
+        class: 'radio-chip' + (egMode === mode ? ' on' : ''),
+        onclick: () => { egMode = mode; renderEgChips(); domArea.disabled = mode !== 'allowlist'; },
+      }, mode));
+    }
+  };
+  const toolChips = h('div', { class: 'radio-row' });
+  const renderToolChips = () => {
+    toolChips.innerHTML = '';
+    for (const mode of ['off', 'allow', 'deny']) {
+      toolChips.appendChild(h('button', {
+        class: 'radio-chip' + (toolMode === mode ? ' on' : ''),
+        onclick: () => { toolMode = mode; renderToolChips(); cmdArea.disabled = mode === 'off'; },
+      }, mode === 'off' ? 'off' : mode === 'allow' ? 'allow-list' : 'deny-list'));
+    }
+  };
+  renderEgChips();
+  renderToolChips();
+
+  const submit = async (btn) => {
+    setBusy(btn, true, isEdit ? 'Saving…' : 'Creating…');
+    msg.innerHTML = '';
+    try {
+      const body = {
+        label: labelInput.value.trim(),
+        egress: { mode: egMode, domains: domArea.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean) },
+        tools: { mode: toolMode, commands: cmdArea.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean) },
+        limits: {
+          cpus: cpusInput.value ? Number(cpusInput.value) : null,
+          memory: memInput.value.trim() || null,
+        },
+      };
+      if (isEdit) {
+        await api(`/api/policies/${encodeURIComponent(p.id)}`, { method: 'PUT', body });
+      } else {
+        body.id = idInput.value.trim().toLowerCase();
+        if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(body.id)) throw new Error('Policy id must be lowercase letters, digits, dots, dashes, underscores');
+        await api('/api/policies', { method: 'POST', body });
+      }
+      toast(`Policy ${isEdit ? p.id : body.id} saved`, 'ok');
+      pushEvent(`UI: ${isEdit ? 'updated' : 'created'} policy ${esc(isEdit ? p.id : body.id)}`, 'info');
+      sov.classList.add('hidden');
+      await pollPolicies();
+      if (state.view === 'policies') renderPolicies($('#main'));
+    } catch (e) {
+      msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+    } finally { setBusy(btn, false); }
+  };
+
+  sov.appendChild(h('h2', {}, isEdit ? `Edit policy: ${esc(p.id)}` : 'New policy'));
+  sov.appendChild(h('div', { class: 'form-row' },
+    h('div', { class: 'field' }, h('label', {}, 'Policy id'), idInput),
+    h('div', { class: 'field' }, h('label', {}, 'Label'), labelInput),
+  ));
+  sov.appendChild(h('div', { class: 'field' }, h('label', {}, `Egress ${h('span', { class: 'pill running small' }, 'native')}`), egChips, domArea));
+  sov.appendChild(h('div', { class: 'field' }, h('label', {}, `Tool rules ${h('span', { class: 'pill warn small' }, 'UI-enforced')}`), toolChips,
+    h('span', { class: 'form-hint' }, 'Command basenames only. Checked at this UI\u2019s exec gateway; direct msb use bypasses it.'), cmdArea));
+  sov.appendChild(h('div', { class: 'form-row' },
+    h('div', { class: 'field' }, h('label', {}, 'vCPUs limit'), cpusInput),
+    h('div', { class: 'field' }, h('label', {}, 'Memory limit'), memInput),
+  ));
+  sov.appendChild(msg);
+  sov.appendChild(h('div', { class: 'slideover-actions' },
+    h('button', { class: 'btn primary', onclick: (e) => submit(e.target) }, isEdit ? 'Save changes' : 'Create policy'),
+    h('button', { class: 'btn ghost', onclick: () => sov.classList.add('hidden') }, 'Cancel'),
+  ));
+  idInput.focus();
+}
+
+// ================================================================
+//  Images view
+// ================================================================
+
+function renderImages(main) {
+  main.appendChild(viewHeader('Images', 'cached OCI images on this host',
+    h('button', { class: 'btn', onclick: () => pollImages().then(() => setView('images')) }, icon('refresh'), 'Refresh'),
+  ));
+  const pullPanel = h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Pull an image'),
+    h('div', { class: 'form-row' },
+      h('div', { class: 'field' },
+        h('input', { class: 'input mono', id: 'img-pull-ref', placeholder: 'ubuntu · python · alpine · ghcr.io/org/image:tag' }),
+        h('span', { class: 'form-hint' }, 'Missing images can surface as "Not authorized" — that is Docker Hub returning 401 for a missing library image, not a credentials problem.'),
+      ),
+      h('button', { class: 'btn primary', onclick: pullImage }, 'Pull'),
+    ),
+    h('div', { id: 'img-pull-msg' }),
+  );
+  main.appendChild(pullPanel);
+  const panel = h('div', { class: 'panel' }, h('div', { id: 'img-table-wrap' }));
+  main.appendChild(panel);
+  renderImageTable();
+}
+
+function renderImageTable() {
+  const wrap = $('#img-table-wrap');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  if (!state.images.length) {
+    wrap.appendChild(h('div', { class: 'empty' }, 'No images cached. Pull one above.'));
+    return;
+  }
+  const table = h('table', { class: 'table' });
+  table.appendChild(h('thead', {}, h('tr', {},
+    h('th', {}, 'Reference'), h('th', {}, 'Digest'), h('th', {}, 'Size'), h('th', {}, 'Layers'), h('th', {}, 'Pulled'), h('th', { style: 'text-align:right' }, ''),
+  )));
+  const tbody = h('tbody');
+  // group by digest to show both tags and canonical refs
+  for (const im of state.images) {
+    const ref = pick(im, 'reference') || '—';
+    const dig = pick(im, 'digest') || '';
+    tbody.appendChild(h('tr', {},
+      h('td', { class: 'mono' }, esc(ref)),
+      h('td', { class: 'mono faint small', title: esc(dig) }, esc(dig ? dig.slice(0, 19) + '…' : '—')),
+      h('td', { class: 'muted nowrap' }, fmtBytes(pick(im, 'size_bytes'))),
+      h('td', { class: 'muted' }, String(pick(im, 'layer_count') ?? '—')),
+      h('td', { class: 'muted small nowrap' }, timeAgo(pick(im, 'created_at'))),
+      h('td', {}, h('div', { class: 'row-actions' },
+        h('button', {
+          class: 'btn sm danger',
+          onclick: async (e) => {
+            const btn = e.target.closest('button');
+            confirmAction(btn, 'Remove image?', async () => {
+              try {
+                await api(`/api/images?ref=${encodeURIComponent(ref)}`, { method: 'DELETE' });
+                toast(`Removed ${ref}`, 'ok');
+                pollImages();
+              } catch (err) { toast(`Remove failed: ${err.message}`, 'error', 8000); }
+            });
+          },
+        }, icon('trash')),
+      )),
+    ));
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+async function pullImage() {
+  const ref = ($('#img-pull-ref').value || '').trim();
+  const msg = $('#img-pull-msg');
+  msg.innerHTML = '';
+  if (!ref) return;
+  try {
+    msg.appendChild(h('div', { class: 'msg info' }, `Pulling ${ref}…`));
+    await api('/api/pull', { method: 'POST', body: { ref } });
+    msg.innerHTML = '';
+    toast(`Pulled ${ref}`, 'ok');
+    $('#img-pull-ref').value = '';
+    pollImages();
+  } catch (e) {
+    msg.innerHTML = '';
+    msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+  }
+}
+
+// ================================================================
+//  Snapshots view
+// ================================================================
+
+function renderSnapshots(main) {
+  main.appendChild(viewHeader('Snapshots', 'checkpoint groups — durable sandbox state',
+    h('button', { class: 'btn', onclick: () => pollSnapshots().then(() => setView('snapshots')) }, icon('refresh'), 'Refresh'),
+  ));
+
+  const createPanel = h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Create snapshot'),
+    h('div', { class: 'form-row' },
+      h('div', { class: 'field' },
+        h('label', {}, 'Sandbox'),
+        h('select', { class: 'input', id: 'snap-src' },
+          ...state.sandboxes.filter(isRunning).map((sb) => h('option', { value: sbName(sb) }, sbName(sb))),
+        ),
+      ),
+      h('div', { class: 'field' }, h('label', {}, 'Group name'), h('input', { class: 'input mono', id: 'snap-group', placeholder: 'my-snap' })),
+      h('div', { class: 'field' }, h('label', {}, 'Checkpoint name'), h('input', { class: 'input mono', id: 'snap-cp', placeholder: 'optional' })),
+      h('button', { class: 'btn primary', onclick: createSnapshot }, icon('camera'), 'Capture'),
+    ),
+    h('div', { id: 'snap-msg' }),
+    h('span', { class: 'form-hint' }, 'A snapshot captures the sandbox state (disk + optional memory) into a named group. Groups can hold multiple checkpoints.'),
+  );
+  main.appendChild(createPanel);
+
+  const listPanel = h('div', { class: 'panel' }, h('div', { id: 'snap-list' }));
+  main.appendChild(listPanel);
+  renderSnapshotsList();
+}
+
+async function createSnapshot() {
+  const sandbox = $('#snap-src').value;
+  const group = $('#snap-group').value.trim();
+  const cp = $('#snap-cp').value.trim();
+  const msg = $('#snap-msg');
+  msg.innerHTML = '';
+  if (!sandbox) { msg.appendChild(h('div', { class: 'msg error' }, 'No running sandbox selected. Snapshots capture a running sandbox.')); return; }
+  try {
+    msg.appendChild(h('div', { class: 'msg info' }, `Snapshotting ${sandbox}… (can take a while on large disks)`));
+    const body = { sandbox };
+    if (group) body.group = group;
+    if (cp) body.name = cp;
+    await api('/api/snapshots', { method: 'POST', body });
+    msg.innerHTML = '';
+    toast('Snapshot captured', 'ok');
+    pushEvent(`UI: snapshot of ${esc(sandbox)}${group ? ` → ${esc(group)}` : ''}`, 'info');
+    pollSnapshots();
+  } catch (e) {
+    msg.innerHTML = '';
+    msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+  }
+}
+
+function renderSnapshotsList() {
+  const list = $('#snap-list');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!state.snapshots.length) {
+    list.appendChild(h('div', { class: 'empty' }, 'No snapshot groups yet. Capture one above — useful before risky experiments.'));
+    return;
+  }
+  const table = h('table', { class: 'table' });
+  table.appendChild(h('thead', {}, h('tr', {},
+    h('th', {}, 'Group'), h('th', {}, 'Checkpoints'), h('th', {}, 'Head'), h('th', { style: 'text-align:right' }, 'Actions'),
+  )));
+  const tbody = h('tbody');
+  for (const g of state.snapshots) {
+    const name = pick(g, 'name') || '—';
+    const count = pick(g, 'count') ?? 0;
+    const head = pick(g, 'head');
+    tbody.appendChild(h('tr', {},
+      h('td', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); toggleSnapGroup(name); } }, esc(name))),
+      h('td', {}, String(count)),
+      h('td', { class: 'mono faint small' }, head ? esc(typeof head === 'string' ? head.slice(0, 24) : JSON.stringify(head).slice(0, 24)) : '—'),
+      h('td', {}, h('div', { class: 'row-actions' },
+        h('button', {
+          class: 'btn sm danger',
+          onclick: (e) => {
+            const btn = e.target.closest('button');
+            confirmAction(btn, 'Remove ALL?', async () => {
+              try {
+                await api(`/api/snapshots/${encodeURIComponent(name)}?all=1`, { method: 'DELETE' });
+                toast(`Removed group ${name}`, 'ok');
+                pollSnapshots();
+              } catch (err) { toast(err.message, 'error', 8000); }
+            });
+          },
+        }, 'Remove all'),
+      )),
+    ));
+    if (state.expandedSnapGroups.has(name)) {
+      const cpData = state.snapCheckpoints[name];
+      const row = h('tr', {}, h('td', { colspan: 5 }, cpData === undefined
+        ? h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }), 'Loading checkpoints…')
+        : renderCheckpoints(name, cpData)));
+      tbody.appendChild(row);
+    }
+  }
+  table.appendChild(tbody);
+  list.appendChild(table);
+}
+
+async function toggleSnapGroup(name) {
+  if (state.expandedSnapGroups.has(name)) {
+    state.expandedSnapGroups.delete(name);
+  } else {
+    state.expandedSnapGroups.add(name);
+    delete state.snapCheckpoints[name];
+    try {
+      const d = await api(`/api/snapshots/${encodeURIComponent(name)}`);
+      state.snapCheckpoints[name] = d.checkpoints ?? d.raw ?? [];
+    } catch (e) {
+      state.snapCheckpoints[name] = { error: e.message };
+    }
+  }
+  renderSnapshotsList();
+}
+
+function renderCheckpoints(group, data) {
+  const wrap = h('div', { style: 'padding:6px 2px' });
+  if (data && data.error) {
+    wrap.appendChild(h('div', { class: 'msg error small' }, esc(data.error)));
+    return wrap;
+  }
+  if (!Array.isArray(data) || !data.length) {
+    wrap.appendChild(h('div', { class: 'faint small' }, 'No checkpoints listed for this group.'));
+    return wrap;
+  }
+  const table = h('table', { class: 'table' });
+  table.appendChild(h('thead', {}, h('tr', {}, h('th', {}, 'ID'), h('th', {}, 'Name'), h('th', {}, 'Size'), h('th', {}, 'Created'), h('th', { style: 'text-align:right' }, 'Actions'))));
+  const tbody = h('tbody');
+  for (const cp of data) {
+    const id = pick(cp, 'snapshot_id', 'id', 'checkpoint_id', 'checkpoint', 'member');
+    const cpName = pick(cp, 'name', 'label', 'title');
+    const cpSize = pick(cp, 'size_bytes');
+    const created = pick(cp, 'created_at', 'timestamp', 'created');
+    const restoreName = h('input', { class: 'input mono', style: 'width:130px', placeholder: 'restore as…' });
+    tbody.appendChild(h('tr', {},
+      h('td', { class: 'mono faint', title: esc(String(id ?? '')) }, esc(String(id ?? '—').slice(0, 28))),
+      h('td', {}, esc(cpName || '—')),
+      h('td', { class: 'muted nowrap' }, fmtBytes(cpSize)),
+      h('td', { class: 'muted small' }, timeAgo(created)),
+      h('td', {}, h('div', { class: 'row-actions' },
+        restoreName,
+        h('button', {
+          class: 'btn sm',
+          onclick: async () => {
+            try {
+              await api('/api/snapshots/restore', { method: 'POST', body: { snapshot: group, name: restoreName.value.trim() } });
+              toast(`Restored ${group} → ${restoreName.value.trim()}`, 'ok');
+              pollSandboxes();
+            } catch (e) { toast(e.message, 'error', 9000); }
+          },
+        }, icon('restore'), 'Restore'),
+        h('button', {
+          class: 'btn sm danger',
+          onclick: async (e) => {
+            const btn = e.target.closest('button');
+            confirmAction(btn, 'Remove?', async () => {
+              try {
+                await api(`/api/snapshots/${encodeURIComponent(group)}?checkpoint=${encodeURIComponent(String(id))}`, { method: 'DELETE' });
+                delete state.snapCheckpoints[group];
+                pollSnapshots();
+              } catch (err) { toast(err.message, 'error', 9000); }
+            });
+          },
+        }, icon('trash')),
+      )),
+    ));
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  wrap.appendChild(h('div', { class: 'form-hint' }, `Restore boots a new sandbox from group ${group} (latest checkpoint unless a specific --checkpoint is selected by the CLI).`));
+  return wrap;
+}
+
+// ================================================================
+//  Security view
+// ================================================================
+
+function renderSecurity(main) {
+  main.appendChild(viewHeader('Security', 'audit, network policy, credentials, posture',
+    h('button', { class: 'btn', onclick: () => { pollAudit(); pollNetPolicies(); pollRegistries(); } }, icon('refresh'), 'Refresh'),
+  ));
+
+  // posture note
+  main.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Isolation model & what this UI does / doesn\u2019t protect'),
+    h('div', { class: 'small muted', style: 'line-height:1.7' },
+      h('p', {}, 'microsandbox runs each sandbox as a hardware-virtualized microVM (Windows Hypervisor Platform on this host) with its own kernel. Guest escapes require breaking out of the hypervisor, not just a kernel exploit — a much higher bar than containers.'),
+      h('p', { html: '<strong>This UI protects:</strong> it only talks to the local msb CLI over loopback (127.0.0.1), records every mutating CLI call to an append-only audit log, never passes registry passwords to sandboxes (they go over stdin into the OS credential store), and redacts secret-looking arguments from the audit log.' }),
+      h('p', { html: '<strong>This UI does not:</strong> provide authentication (any local process can reach the API), protect the host from a malicious sandbox launched <em>outside</em> this UI, or enforce network policy on sandboxes that already exist — network rules are fixed at sandbox creation by the CLI, so policy edits apply on the next create. Enforcement itself is native microVM networking (DNS + TLS-SNI classification with default-deny), not something this UI adds.' }),
+    ),
+  ));
+
+  const grid = h('div', { class: 'two-col' });
+
+  // registries
+  const regPanel = h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Registry credentials'),
+    h('div', { class: 'small muted', style: 'margin-bottom:10px' }, 'Passwords are stored by msb in the OS credential store (', h('span', { id: 'reg-store-name' }, 'this machine\u2019s keyring'), ') via ', h('span', { class: 'mono' }, 'msb registry login'), ', sent over stdin — never via argv, logs, or this page after submit. They are never exposed to sandbox guests. On macOS this UI additionally keeps a reference copy in the Keychain under the ', h('span', { class: 'mono' }, 'msb-ui'), ' service.'),
+    h('pre', { class: 'console', id: 'reg-list', style: 'min-height:0;max-height:120px;margin-bottom:10px' }, 'loading…'),
+    h('div', { class: 'form-row' },
+      h('div', { class: 'field' }, h('label', {}, 'Registry'), h('input', { class: 'input mono', id: 'reg-host', placeholder: 'ghcr.io' })),
+      h('div', { class: 'field' }, h('label', {}, 'Username'), h('input', { class: 'input mono', id: 'reg-user' })),
+      h('div', { class: 'field' }, h('label', {}, 'Password / token'), h('input', { class: 'input mono', id: 'reg-pass', type: 'password' })),
+      h('button', { class: 'btn primary', onclick: registryLogin }, 'Store'),
+    ),
+    h('div', { id: 'reg-msg' }),
+    h('div', { id: 'reg-logout-row', class: 'flex wrap', style: 'margin-top:8px' }),
+  );
+  grid.appendChild(regPanel);
+
+  // net policies
+  const npPanel = h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Sandbox URL allow-lists'),
+    h('div', { class: 'small muted', style: 'margin-bottom:10px' }, 'Policies are applied when a sandbox is created (the CLI fixes network config at creation). Editing a policy here updates the stored intent — recreate the sandbox to apply it. The security tab of a sandbox shows its effective policy.'),
+    h('div', { id: 'np-list' }),
+    h('div', { class: 'form-row', style: 'margin-top:10px' },
+      h('div', { class: 'field' }, h('label', {}, 'Sandbox name'), h('input', { class: 'input mono', id: 'np-name', placeholder: 'sandbox name', list: 'np-names' })),
+      h('datalist', { id: 'np-names' }, ...state.sandboxes.map((sb) => h('option', { value: sbName(sb) }))),
+      h('div', { class: 'field' }, h('label', {}, 'Mode'), h('select', { class: 'input', id: 'np-mode' },
+        h('option', { value: 'open' }, 'open'), h('option', { value: 'allowlist' }, 'allowlist'), h('option', { value: 'deny' }, 'deny'))),
+    ),
+    h('div', { class: 'field', style: 'margin-top:8px' }, h('label', {}, 'Allowed domains (one per line)'),
+      h('textarea', { class: 'input mono', id: 'np-domains', rows: 3, placeholder: 'api.github.com\n*.python.org' })),
+    h('div', { class: 'flex', style: 'margin-top:8px' },
+      h('button', { class: 'btn primary sm', onclick: saveNetPolicy }, 'Save policy'),
+      h('button', { class: 'btn sm', onclick: clearNetPolicy }, 'Clear'),
+    ),
+    h('div', { id: 'np-msg' }),
+  );
+  grid.appendChild(npPanel);
+  main.appendChild(grid);
+
+  // policy objects + bindings summary
+  const polPanel = h('div', { class: 'panel section', style: 'margin-top:12px' },
+    h('div', { class: 'panel-title' }, 'Enterprise policies', h('span', { class: 'spacer' }), h('a', { href: '#', onclick: (e) => { e.preventDefault(); setView('policies'); } }, 'manage →')),
+    h('div', { class: 'small muted', style: 'margin-bottom:8px' }, 'Egress and resource limits are enforced natively by the microVM at create time. Tool rules have no native msb equivalent — they are enforced at this UI\u2019s exec gateway only, so direct msb use bypasses them (labelled honestly on each rule).'),
+    h('div', { id: 'sec-policy-bindings' }),
+  );
+  main.appendChild(polPanel);
+
+  // audit log
+  main.appendChild(h('div', { class: 'panel section', style: 'margin-top:12px' },
+    h('div', { class: 'panel-title' }, 'Operation audit log', h('span', { class: 'spacer' }), h('span', { class: 'faint small' }, 'every mutating CLI call made through this UI · newest first')),
+    h('table', { class: 'table audit-table' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Result'), h('th', {}, 'Action'), h('th', {}, 'Arguments'), h('th', {}, 'Duration'))),
+      h('tbody', { id: 'audit-body' }, h('tr', {}, h('td', { colspan: 5, class: 'faint' }, 'Loading…'))),
+    ),
+  ));
+
+  pollAudit();
+  pollNetPolicies().then(renderNetPolicyList);
+  pollRegistries();
+  pollPolicies().then(renderSecBindings);
+  viewTimer = setInterval(() => { pollAudit(); renderNetPolicyList(); pollPolicies().then(renderSecBindings); }, 10000);
+}
+
+function renderSecBindings() {
+  const wrap = $('#sec-policy-bindings');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const names = Object.keys(state.policies);
+  const binds = Object.entries(state.bindings);
+  if (!names.length && !binds.length) {
+    wrap.appendChild(h('div', { class: 'faint small' }, 'No policy objects defined yet — see the Policies view.'));
+    return;
+  }
+  for (const id of names.sort()) {
+    const p = state.policies[id];
+    const bound = binds.filter(([, b]) => b.policyId === id).map(([n]) => n);
+    wrap.appendChild(h('div', { class: 'finding', style: 'margin-bottom:4px' },
+      h('span', { class: 'mono', style: 'font-weight:600' }, esc(id)),
+      h('span', { class: 'muted small' }, `${esc(egressSummary(p))} · tools ${p.tools?.mode || 'off'} · ${bound.length ? 'applied to ' + bound.map(esc).join(', ') : 'not applied'}`),
+    ));
+  }
+}
+
+async function pollRegistries() {
+  const pre = $('#reg-list');
+  try {
+    const d = await api('/api/registries');
+    if (pre) pre.textContent = (d.raw || '').trim() || 'No registries configured.';
+    if (d.backend && d.backend.store) {
+      const el = $('#reg-store-name');
+      if (el) el.textContent = d.backend.store;
+    }
+    const row = $('#reg-logout-row');
+    if (row) {
+      row.innerHTML = '';
+      const lines = (d.raw || '').split('\n').slice(1).map((l) => l.trim().split(/\s+/)[0]).filter((x) => x && x !== '—');
+      for (const host of lines) {
+        row.appendChild(h('button', {
+          class: 'btn sm danger',
+          onclick: async () => {
+            try { await api(`/api/registries/${encodeURIComponent(host)}`, { method: 'DELETE' }); toast(`Removed credentials for ${host}`, 'ok'); pollRegistries(); }
+            catch (e) { toast(e.message, 'error', 8000); }
+          },
+        }, `Remove ${host}`));
+      }
+    }
+  } catch (e) {
+    if (pre) pre.textContent = e.message;
+  }
+}
+
+async function registryLogin() {
+  const registry = $('#reg-host').value.trim();
+  const username = $('#reg-user').value.trim();
+  const password = $('#reg-pass').value;
+  const msg = $('#reg-msg');
+  msg.innerHTML = '';
+  try {
+    await api('/api/registries/login', { method: 'POST', body: { registry, username, password } });
+    $('#reg-pass').value = '';
+    toast(`Credentials stored for ${registry}`, 'ok');
+    pollRegistries();
+  } catch (e) {
+    msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+  }
+}
+
+function renderNetPolicyList() {
+  const el = $('#np-list');
+  if (!el) return;
+  el.innerHTML = '';
+  const entries = Object.entries(state.netPolicies);
+  if (!entries.length) {
+    el.appendChild(h('div', { class: 'faint small' }, 'No stored policies. Create one below — it is applied when a sandbox with that name is created.'));
+    return;
+  }
+  for (const [name, p] of entries) {
+    el.appendChild(h('div', { class: 'finding' },
+      h('span', { class: 'mono', style: 'min-width:130px' }, esc(name)),
+      h('span', { class: p.mode === 'open' ? 'pill info' : p.mode === 'deny' ? 'pill danger' : 'pill warn' }, esc(p.mode)),
+      h('span', { class: 'muted small', style: 'flex:1;overflow-wrap:anywhere' }, esc((p.domains || []).join(', ') || '—')),
+      h('button', {
+        class: 'btn sm ghost',
+        onclick: () => {
+          $('#np-name').value = name;
+          $('#np-mode').value = p.mode || 'open';
+          $('#np-domains').value = (p.domains || []).join('\n');
+        },
+      }, 'edit'),
+    ));
+  }
+}
+
+async function saveNetPolicy() {
+  const name = $('#np-name').value.trim();
+  const mode = $('#np-mode').value;
+  const domains = $('#np-domains').value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  const msg = $('#np-msg');
+  msg.innerHTML = '';
+  try {
+    await api(`/api/net-policies/${encodeURIComponent(name)}`, { method: 'PUT', body: { mode, domains } });
+    toast(`Policy saved for ${name} (applies on next create)`, 'ok');
+    await pollNetPolicies();
+    renderNetPolicyList();
+  } catch (e) {
+    msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+  }
+}
+
+async function clearNetPolicy() {
+  const name = $('#np-name').value.trim();
+  const msg = $('#np-msg');
+  msg.innerHTML = '';
+  if (!name) return;
+  try {
+    await api(`/api/net-policies/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    toast(`Policy cleared for ${name}`, 'ok');
+    await pollNetPolicies();
+    renderNetPolicyList();
+  } catch (e) {
+    msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+  }
+}
+
+// ================================================================
+//  Drawer (per-sandbox detail)
+// ================================================================
+
+const DRAWER_TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'metrics', label: 'Metrics' },
+  { id: 'exec', label: 'Console' },
+  { id: 'logs', label: 'Logs' },
+];
+
+let drawerTimer = null;
+
+function openDrawer(name, tab = 'overview') {
+  state.drawer = { name, tab };
+  const sb = state.sandboxes.find((s) => sbName(s) === name);
+  renderDrawer(sb);
+}
+
+function closeDrawer() {
+  state.drawer = null;
+  if (drawerTimer) { clearInterval(drawerTimer); drawerTimer = null; }
+  $('#drawer').classList.add('hidden');
+}
+
+function updateDrawerHeaderStatus(sb) {
+  const el = $('#drawer-status');
+  if (el && sb) el.innerHTML = '';
+  if (el && sb) el.appendChild(statusPill(sbStatus(sb)));
+}
+
+async function renderDrawer(sb) {
+  const { name, tab } = state.drawer;
+  if (!state.drawer) return;
+  const dr = $('#drawer');
+  dr.classList.remove('hidden');
+  dr.innerHTML = '';
+  dr.appendChild(h('div', { class: 'drawer-header' },
+    h('div', {},
+      h('div', { class: 'drawer-title' }, esc(name)),
+      h('div', { class: 'flex small muted', style: 'margin-top:4px' },
+        h('span', { id: 'drawer-status' }, sb ? '' : ''),
+        h('span', {}, sb ? esc(sbImage(sb) || '') : ''),
+      ),
+    ),
+    h('span', { class: 'spacer' }),
+    h('button', { class: 'btn ghost', onclick: closeDrawer, title: 'Close' }, '✕'),
+  ));
+  const tabs = h('div', { class: 'tabs' });
+  for (const t of DRAWER_TABS) {
+    tabs.appendChild(h('button', {
+      class: 'tab' + (tab === t.id ? ' active' : ''),
+      onclick: () => {
+        if (state.__stopLive) state.__stopLive();
+        if (state.__stopLogs) state.__stopLogs();
+        state.drawer.tab = t.id;
+        if (drawerTimer) { clearInterval(drawerTimer); drawerTimer = null; }
+        renderDrawer(state.sandboxes.find((s) => sbName(s) === name));
+      },
+    }, t.label));
+  }
+  dr.appendChild(tabs);
+  const body = h('div', { class: 'drawer-body', id: 'drawer-body' });
+  dr.appendChild(body);
+
+  if (tab === 'overview') renderOverviewTab(body, sb);
+  else if (tab === 'metrics') renderMetricsTab(false);
+  else if (tab === 'exec') renderExecTab(body);
+  else if (tab === 'logs') renderLogsTab(body);
+}
+
+// ------------------------------------------------------- overview + security
+
+async function renderOverviewTab(body, sb) {
+  body.appendChild(h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }), 'Inspecting…'));
+  let d;
+  try {
+    d = await api(`/api/sandboxes/${encodeURIComponent(state.drawer.name)}/inspect`);
+  } catch (e) {
+    body.innerHTML = '';
+    body.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+    return;
+  }
+  body.innerHTML = '';
+  const ins = d.inspect || {};
+  const cfg = ins.config || {};
+  const net = (cfg.network) || {};
+  const pol = net.policy || {};
+  const name = state.drawer.name;
+
+  // quick actions
+  const running = sb ? isRunning(sb) : false;
+  body.appendChild(h('div', { class: 'flex wrap', style: 'margin-bottom:14px' },
+    running
+      ? h('button', { class: 'btn sm', onclick: (e) => sandboxAction(e.target.closest('button'), sb || { name }, 'stop') }, icon('stop'), 'Stop')
+      : h('button', { class: 'btn sm', onclick: (e) => sandboxAction(e.target.closest('button'), sb || { name }, 'start') }, icon('play'), 'Start'),
+    h('button', { class: 'btn sm', onclick: () => snapshotFromDrawer() }, icon('camera'), 'Snapshot'),
+    running ? h('button', { class: 'btn sm', onclick: () => openForkSlideOver(name) }, icon('fork'), 'Fork') : null,
+    h('button', {
+      class: 'btn sm danger',
+      onclick: (e) => {
+        const btn = e.target.closest('button');
+        if (running) confirmAction(btn, 'Stop + remove?', () => sandboxAction(btn, sb || { name }, 'remove', true));
+        else confirmAction(btn, 'Remove?', () => sandboxAction(btn, sb || { name }, 'remove', false));
+      },
+    }, icon('trash'), 'Remove'),
+  ));
+  body.appendChild(h('div', { id: 'drawer-msg' }));
+
+  // facts
+  const image = pick(cfg, 'image');
+  const imgRef = image && image.Oci ? pick(image.Oci, 'reference') : (typeof image === 'string' ? image : null);
+  const kv = h('dl', { class: 'kv' });
+  const addKv = (k, v) => { if (v != null && v !== '') { kv.appendChild(h('dt', {}, k)); kv.appendChild(h('dd', {}, String(v))); } };
+  addKv('status', ins.status || (sb ? sbStatus(sb) : null));
+  addKv('image', imgRef);
+  addKv('created', ins.created_at ? new Date(ins.created_at).toLocaleString() : null);
+  addKv('vCPUs', pick(cfg, 'cpus'));
+  addKv('memory', pick(cfg, 'memory'));
+  const lc = cfg.lifecycle || {};
+  addKv('max duration', lc.max_duration_secs ? `${lc.max_duration_secs}s` : null);
+  addKv('idle timeout', lc.idle_timeout_secs ? `${lc.idle_timeout_secs}s` : null);
+  addKv('deployment', cfg.deployment_profile);
+  body.appendChild(h('div', { class: 'panel', style: 'margin-bottom:12px' }, h('div', { class: 'panel-title' }, 'Configuration'), kv));
+
+  // ---- live metrics (updated by pollMetrics while this tab is open)
+  const livePanel = h('div', { class: 'panel', style: 'margin-bottom:12px' },
+    h('div', { class: 'panel-title' }, 'Live now', h('span', { class: 'spacer' }), h('span', { class: 'faint small' }, 'sampled every 5s')),
+    h('div', { id: 'ov-live' }),
+  );
+  body.appendChild(livePanel);
+  renderOverviewLive();
+
+  // ---- security findings
+  const findings = h('div');
+  const mountList = cfg.mounts || [];
+  if (mountList.length) {
+    for (const mnt of mountList) {
+      findings.appendChild(h('div', { class: 'finding warn' },
+        h('span', {}, '⚠'),
+        h('span', {}, h('strong', {}, 'Host mount: '), JSON.stringify(mnt).slice(0, 200), ' — guest can read/write this host path.'),
+      ));
+    }
+  } else {
+    findings.appendChild(h('div', { class: 'finding ok-f' }, h('span', {}, '✓'), h('span', {}, 'No host paths mounted into the guest.')));
+  }
+  const secrets = (cfg.secrets && cfg.secrets.secrets) || [];
+  if (secrets.length) {
+    findings.appendChild(h('div', { class: 'finding warn' }, h('span', {}, '⚠'),
+      h('span', {}, `Protected secrets configured: ${secrets.map((s) => esc(JSON.stringify(s).slice(0, 80))).join(', ')}`)));
+  }
+  // network posture
+  const rules = pol.rules || [];
+  const egressDefault = pol.default_egress || (net.enabled === false ? 'disabled' : 'implicit');
+  if (net.enabled === false) {
+    findings.appendChild(h('div', { class: 'finding ok-f' }, h('span', {}, '✓'), h('span', {}, 'Network fully disabled for this sandbox.')));
+  } else if (egressDefault === 'deny') {
+    const strictNote = pol.strict === false
+      ? ' — strict mode OFF, hostname allows weakened to IP-only filtering'
+      : ', TLS-SNI + DNS classification active';
+    findings.appendChild(h('div', { class: 'finding ok-f' }, h('span', {}, '✓'),
+      h('span', {}, `Egress default-deny with ${rules.length} rule(s)${strictNote}.`)));
+    for (const r of rules) {
+      const dest = r.destination || {};
+      const target = dest.domain ? `domain ${dest.domain}` : dest.group ? `group ${dest.group}` : dest.ip || dest.cidr || JSON.stringify(dest);
+      findings.appendChild(h('div', { class: 'finding' },
+        h('span', { class: r.action === 'allow' ? 'pill running' : 'pill danger' }, esc(r.action)),
+        h('span', { class: 'small' }, esc(`${r.direction || 'egress'} · ${target}${(r.ports || []).length ? ` · ports ${r.ports.map((p) => p.start === p.end ? p.start : `${p.start}-${p.end}`).join(',')}` : ''}`)),
+      ));
+    }
+  } else {
+    findings.appendChild(h('div', { class: 'finding warn' }, h('span', {}, '⚠'),
+      h('span', {}, 'Egress is not default-deny — this sandbox has broad network reach. Recreate it with a URL allow-list policy to restrict egress.')));
+  }
+  // stored-vs-effective drift
+  const stored = state.netPolicies[name];
+  if (stored && stored.mode !== 'open') {
+    const effectiveDeny = net.enabled === false || egressDefault === 'deny';
+    if (stored.mode === 'deny' && net.enabled !== false) {
+      findings.appendChild(h('div', { class: 'finding warn' }, h('span', {}, '⚠'), h('span', {}, `Stored policy is "deny" but this sandbox has network enabled — policy changed after creation. Recreate to apply.`)));
+    } else if (stored.mode === 'allowlist' && !effectiveDeny) {
+      findings.appendChild(h('div', { class: 'finding warn' }, h('span', {}, '⚠'), h('span', {}, 'Stored allow-list policy not in effect on this sandbox — recreate to apply.')));
+    }
+  }
+  body.appendChild(h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Security'),
+    findings,
+  ));
+
+  // ---- policy binding & compliance
+  const policyPanel = h('div', { class: 'panel', style: 'margin-top:12px' },
+    h('div', { class: 'panel-title' }, 'Policy'),
+    h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }), 'Checking bindings…'),
+  );
+  body.appendChild(policyPanel);
+  try {
+    const pd = await api(`/api/sandboxes/${encodeURIComponent(name)}/policy`);
+    policyPanel.innerHTML = '';
+    if (!pd.bound) {
+      policyPanel.appendChild(h('div', { class: 'faint small' }, 'No policy bound. Apply one from the New sandbox form (bindings apply at create time).'));
+    } else if (!pd.policy) {
+      policyPanel.appendChild(h('div', { class: 'finding warn' }, h('span', {}, '⚠'),
+        h('span', {}, `Bound to policy "${esc(pd.policyId)}" which no longer exists — recreate the sandbox under a valid policy or remove the binding.`)));
+    } else {
+      const p = pd.policy;
+      policyPanel.appendChild(h('div', { class: 'flex wrap', style: 'gap:8px;align-items:center;margin-bottom:10px' },
+        h('span', { class: 'mono', style: 'font-weight:600' }, esc(p.id)),
+        p.label ? h('span', { class: 'muted small' }, esc(p.label)) : null,
+        h('span', { class: 'spacer' }),
+        h('span', { class: 'faint small' }, `bound ${timeAgo(pd.boundAt)}`),
+      ));
+      const rows = h('div', { class: 'small' });
+      const eg = p.egress || { mode: 'open' };
+      rows.appendChild(h('div', { class: 'finding' }, enforcePill('native'),
+        h('span', {}, `Egress: ${esc(egressSummary(p))}${eg.mode === 'allowlist' ? ` — ${(eg.domains || []).map((d) => esc(d)).join(', ')}` : ''}`)));
+      rows.appendChild(h('div', { class: 'finding' },
+        p.tools && p.tools.mode !== 'off' ? enforcePill('ui') : h('span', { class: 'pill', style: 'border-color:var(--border-strong);color:var(--text-muted)' }, 'off'),
+        h('span', {}, p.tools && p.tools.mode !== 'off'
+          ? `Tools (${esc(p.tools.mode)}-list): ${(p.tools.commands || []).map((c) => esc(c)).join(', ')} — enforced on exec requests through this UI`
+          : 'No tool rules.')));
+      rows.appendChild(h('div', { class: 'finding' }, enforcePill('native'),
+        h('span', {}, `Limits: ${p.limits?.cpus ? `${esc(String(p.limits.cpus))} vCPU` : ''}${p.limits?.cpus && p.limits?.memory ? ' / ' : ''}${p.limits?.memory ? esc(String(p.limits.memory)) : ''}${!p.limits?.cpus && !p.limits?.memory ? 'unconstrained' : ''}`)));
+      policyPanel.appendChild(rows);
+      for (const d of (pd.drift || [])) {
+        policyPanel.appendChild(h('div', { class: 'finding warn' }, h('span', {}, '⚠'),
+          h('span', {}, `${esc(d.field)}: effective ${esc(d.effective)} vs policy ${esc(d.policy)} — ${esc(d.note)}`)));
+      }
+      if (pd.inspectError) {
+        policyPanel.appendChild(h('div', { class: 'faint small', style: 'margin-top:6px' }, `Could not verify effective config: ${esc(pd.inspectError)}`));
+      } else if (!(pd.drift || []).length) {
+        policyPanel.appendChild(h('div', { class: 'finding ok-f', style: 'margin-top:6px' }, h('span', {}, '✓'), h('span', {}, 'Effective config matches the policy.')));
+      }
+    }
+  } catch (e) {
+    policyPanel.innerHTML = '';
+    policyPanel.appendChild(h('div', { class: 'msg error small' }, esc(e.message)));
+  }
+}
+
+async function snapshotFromDrawer() {
+  const msg = $('#drawer-msg');
+  if (msg) msg.innerHTML = '';
+  const group = prompt('Snapshot group name (leave blank for auto):');
+  if (group === null) return;
+  try {
+    if (msg) msg.appendChild(h('div', { class: 'msg info' }, 'Snapshotting… this can take a while.'));
+    const body = { sandbox: state.drawer.name };
+    if (group.trim()) body.group = group.trim();
+    await api('/api/snapshots', { method: 'POST', body });
+    if (msg) msg.innerHTML = '';
+    toast('Snapshot captured', 'ok');
+    pollSnapshots();
+  } catch (e) {
+    if (msg) { msg.innerHTML = ''; msg.appendChild(h('div', { class: 'msg error' }, esc(e.message))); }
+  }
+}
+
+// ------------------------------------------------------- metrics tab
+
+function renderMetricsTab(rerenderOnly) {
+  const body = $('#drawer-body');
+  if (!body || !state.drawer || state.drawer.tab !== 'metrics') return;
+  const name = state.drawer.name;
+  if (!rerenderOnly) {
+    body.innerHTML = '';
+    body.appendChild(h('div', { class: 'flex wrap', style: 'margin-bottom:10px' },
+      h('span', { class: 'conn-state' }, h('span', { class: 'spinner' }), 'collecting samples… (5s interval)'),
+    ));
+    const grid = h('div', { class: 'two-col' });
+    const mk = (id, label) => h('div', { class: 'panel', style: 'padding:12px' },
+      h('div', { class: 'small muted', style: 'margin-bottom:6px' }, label), h('canvas', { id }));
+    grid.appendChild(mk('mx-cpu', 'CPU %'));
+    grid.appendChild(mk('mx-mem', 'Memory (MB) — used vs limit'));
+    grid.appendChild(mk('mx-net', 'Network — rx/tx (KB/s)'));
+    grid.appendChild(mk('mx-disk', 'Disk I/O — read/write (KB/s)'));
+    body.appendChild(grid);
+    body.appendChild(h('div', { class: 'faint small', style: 'margin-top:8px' }, `Rolling ${120 * 5}s window, client-side. Data is point-in-time from msb metrics, sampled by this UI.`));
+  }
+  const buf = state.metrics[name] || [];
+  const r = rates(buf);
+  const memMB = buf.map((s) => (s.mem != null ? s.mem / 1048576 : null));
+  const memLimMB = buf.map((s) => (s.memLimit != null ? s.memLimit / 1048576 : null));
+  const c = (id) => document.getElementById(id);
+  if (c('mx-cpu')) drawChart(c('mx-cpu'), { height: 120, series: [{ data: buf.map((s) => s.cpu), color: cssVar('--accent', '#6e8efb'), fill: true }], yFormat: (v) => v.toFixed(0) + '%' });
+  if (c('mx-mem')) drawChart(c('mx-mem'), { height: 120, series: [{ data: memMB, color: cssVar('--purple', '#bc8cff'), fill: true }, { data: memLimMB, color: cssVar('--text-faint', '#59636e'), dashed: true }], yFormat: (v) => v.toFixed(0) });
+  if (c('mx-net')) drawChart(c('mx-net'), { height: 120, series: [{ data: r.rxBps.map((v) => (v != null ? v / 1024 : null)), color: cssVar('--green', '#3fb950') }, { data: r.txBps.map((v) => (v != null ? v / 1024 : null)), color: cssVar('--cyan', '#39c5cf') }], yFormat: (v) => v.toFixed(0) });
+  if (c('mx-disk')) drawChart(c('mx-disk'), { height: 120, series: [{ data: r.drBps.map((v) => (v != null ? v / 1024 : null)), color: cssVar('--yellow', '#d29922') }, { data: r.dwBps.map((v) => (v != null ? v / 1024 : null)), color: cssVar('--red', '#f85149') }], yFormat: (v) => v.toFixed(0) });
+}
+
+// ------------------------------------------------------- exec console tab
+
+const execState = { live: false, timer: null, histIdx: -1 };
+
+function renderExecTab(body) {
+  body.innerHTML = '';
+  const name = state.drawer.name;
+  const out = h('div', { class: 'console', id: 'exec-out', style: 'height:340px' },
+    h('span', { class: 'meta' }, `Console for ${name} — commands run via msb exec (no shell by default; use  sh -c "…"  for pipes/&&/redirects).`),
+  );
+  const input = h('input', { class: 'input mono', id: 'exec-input', placeholder: 'ls -la   ·   sh -c "cat /etc/os-release | head -1"', spellcheck: 'false' });
+  const liveBtn = h('button', { class: 'btn sm', title: 'Re-run every 5s (pseudo-streaming; msb exec has no attach mode)', onclick: toggleLive }, '▶ Live');
+  const conn = h('span', { class: 'conn-state' }, h('span', { class: 'dot' }), 'idle');
+
+  const run = async () => {
+    const cmd = input.value.trim();
+    if (!cmd) return;
+    pushExecHistory(cmd);
+    execState.histIdx = -1;
+    if (!execState.live) { input.value = ''; }
+    appendExecLine(out, `$ ${cmd}`, 'meta');
+    conn.querySelector('.dot').className = 'dot';
+    conn.lastChild.textContent = ' running…';
+    const started = Date.now();
+    try {
+      const d = await api('/api/exec', { method: 'POST', body: { name, command: cmd } });
+      if (d.stdout) appendExecLine(out, d.stdout);
+      if (d.stderr) appendExecLine(out, d.stderr, 'stderr');
+      appendExecLine(out, `— exit ${d.exitCode ?? 0} in ${Date.now() - started}ms`, 'meta');
+      conn.querySelector('.dot').className = 'dot ok';
+      conn.lastChild.textContent = 'connected';
+      out.scrollTop = out.scrollHeight;
+    } catch (e) {
+      appendExecLine(out, `error: ${e.message}`, 'stderr');
+      conn.querySelector('.dot').className = 'dot bad';
+      conn.lastChild.textContent = 'error';
+      out.scrollTop = out.scrollHeight;
+      if (!execState.live) stopLive();
+    }
+  };
+
+  function appendExecLine(parent, text, cls) {
+    parent.appendChild(h('span', { class: 'console-line' + (cls ? ' ' + cls : '') }, text + '\n'));
+  }
+
+  function toggleLive() {
+    if (execState.live) stopLive();
+    else {
+      execState.live = true;
+      liveBtn.textContent = '■ Stop';
+      liveBtn.classList.add('primary');
+      const tick = () => run();
+      tick();
+      execState.timer = setInterval(tick, 5000);
+    }
+  }
+  function stopLive() {
+    execState.live = false;
+    liveBtn.textContent = '▶ Live';
+    liveBtn.classList.remove('primary');
+    if (execState.timer) { clearInterval(execState.timer); execState.timer = null; }
+    conn.querySelector('.dot').className = 'dot';
+    conn.lastChild.textContent = 'stopped';
+  }
+  // expose for cleanup when switching tabs
+  state.__stopLive = stopLive;
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); run(); }
+    else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!state.execHistory.length) return;
+      execState.histIdx = Math.min(execState.histIdx + 1, state.execHistory.length - 1);
+      input.value = state.execHistory[execState.histIdx];
+      setTimeout(() => input.setSelectionRange(input.value.length, input.value.length), 0);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (execState.histIdx <= 0) { execState.histIdx = -1; input.value = ''; return; }
+      execState.histIdx--;
+      input.value = state.execHistory[execState.histIdx];
+    }
+  });
+
+  body.appendChild(out);
+  body.appendChild(h('div', { class: 'exec-bar' }, input,
+    h('button', { class: 'btn primary sm', onclick: run }, 'Run'), liveBtn, conn));
+  const hist = h('div', { class: 'panel', style: 'margin-top:12px;padding:10px 12px' },
+    h('div', { class: 'small muted', style: 'margin-bottom:6px' }, 'Recent commands (↑/↓ in the input)'),
+    h('div', { class: 'flex wrap' }, ...state.execHistory.slice(0, 12).map((c) =>
+      h('button', { class: 'btn sm ghost mono', onclick: () => { input.value = c; input.focus(); } }, esc(c.length > 40 ? c.slice(0, 40) + '…' : c)))),
+  );
+  body.appendChild(hist);
+  input.focus();
+}
+
+// ------------------------------------------------------- logs tab
+
+const logsState = { timer: null, lastLen: 0 };
+
+function renderLogsTab(body) {
+  body.innerHTML = '';
+  const name = state.drawer.name;
+  const conn = h('span', { class: 'conn-state' }, h('span', { class: 'dot' }), 'connecting…');
+  const pauseNote = h('span', { class: 'faint small hidden' }, 'paused (scrolled up) — scroll to bottom to resume');
+  const pre = h('div', { class: 'console', id: 'logs-out', style: 'height:420px' }, h('span', { class: 'meta' }, `Captured output for ${name} (msb logs --tail). Polling every 3s.`));
+  body.appendChild(h('div', { class: 'flex', style: 'margin-bottom:8px' }, conn, pauseNote));
+  body.appendChild(pre);
+
+  let paused = false;
+  pre.addEventListener('scroll', () => {
+    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+    paused = !atBottom;
+    pauseNote.classList.toggle('hidden', !paused);
+  });
+
+  const tick = async () => {
+    if (!state.drawer || state.drawer.tab !== 'logs') return;
+    try {
+      const d = await api(`/api/sandboxes/${encodeURIComponent(name)}/logs?tail=400`);
+      const text = (d.logs || '') + (d.stderr ? `\n${d.stderr}` : '');
+      conn.querySelector('.dot').className = 'dot ok';
+      conn.lastChild.textContent = 'live';
+      if (text.trim() !== (pre.dataset.last || '')) {
+        pre.dataset.last = text;
+        pre.innerHTML = '';
+        // colorize stderr-ish lines lightly
+        for (const line of text.split('\n')) {
+          pre.appendChild(h('span', { class: 'console-line' + (/error|fail/i.test(line) ? ' stderr' : '') }, line + '\n'));
+        }
+        if (!paused) pre.scrollTop = pre.scrollHeight;
+      }
+    } catch (e) {
+      conn.querySelector('.dot').className = 'dot bad';
+      conn.lastChild.textContent = e.status === 503 ? 'msb offline' : 'error';
+    }
+  };
+  tick();
+  logsState.timer = setInterval(tick, 3000);
+  state.__stopLogs = () => { if (logsState.timer) { clearInterval(logsState.timer); logsState.timer = null; } };
+}
+
+// ================================================================
+//  Boot
+// ================================================================
+
+function closeDrawerWrap() {
+  if (state.__stopLive) state.__stopLive();
+  if (state.__stopLogs) state.__stopLogs();
+  closeDrawer();
+}
+
+// patch tab switching cleanup: wrap renderDrawer calls that leave exec/logs
+
+
+// ================================================================
+//  Guides — static in-app runbook (no external fetches)
+// ================================================================
+
+function codeBlock(text) {
+  return h('div', { class: 'code-block' }, text);
+}
+
+function guideToc(items) {
+  return h('div', { class: 'guide-toc' }, items.map(([id, label]) =>
+    h('a', { href: `#${id}`, onclick: (e) => {
+      e.preventDefault();
+      const el = document.getElementById(id);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } }, label),
+  ));
+}
+
+// ================================================================
+//  Get started (guided first run)
+// ================================================================
+
+function tourSeen() { try { return !!localStorage.getItem('msbui.tourSeen'); } catch { return false; } }
+function markTourSeen() { try { localStorage.setItem('msbui.tourSeen', '1'); } catch { /* full */ } }
+
+function renderGetStarted(main) {
+  const refresh = () => { if (state.view === 'getstarted') { const m = $('#main'); m.innerHTML = ''; renderGetStarted(m); } };
+  viewTimer = setInterval(refresh, 8000);
+
+  const runningSb = state.sandboxes.find(isRunning);
+  const doneAll = state.cli.installed && state.images.length > 0 && state.sandboxes.length > 0;
+
+  main.appendChild(viewHeader('Get started', 'stand up your first sandbox in a few steps'));
+
+  if (!tourSeen()) {
+    main.appendChild(h('div', { class: 'callout info section' },
+      h('strong', {}, 'New here? '),
+      'Take the 60-second tour of the interface — you can replay it any time from here.',
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn sm', onclick: () => startTour(true) }, '▶ Start tour'),
+    ));
+  }
+
+  const steps = [
+    {
+      n: 1, title: 'Detect the msb CLI',
+      body: h('span', {}, 'msb-ui drives the ', h('span', { class: 'mono' }, 'msb'), ' CLI on this host. Everything below needs it detected.'),
+      ok: state.cli.installed,
+      okText: state.cli.installed ? `msb ${state.cli.version || ''} detected` : null,
+      failText: state.cli.installed ? null : 'msb not detected — install microsandbox, then refresh',
+      action: null,
+    },
+    {
+      n: 2, title: 'Pull an image',
+      body: h('span', {}, 'Sandboxes are created from images (e.g. ', h('span', { class: 'mono' }, 'alpine'), ', ', h('span', { class: 'mono' }, 'python'), ', ', h('span', { class: 'mono' }, 'ubuntu'), '). Pulls happen on the host, using host registry credentials if needed.'),
+      ok: state.images.length > 0,
+      okText: state.images.length ? `${state.images.length} image${state.images.length === 1 ? '' : 's'} cached` : null,
+      failText: state.images.length ? null : 'no images cached yet',
+      action: h('button', { class: 'btn sm', onclick: () => setView('images') }, 'Go to Images'),
+    },
+    {
+      n: 3, title: 'Create your first sandbox',
+      body: h('span', {}, 'Give it an explicit name and — optionally — a policy: egress allow-lists and resource limits are enforced natively by the microVM at create time.'),
+      ok: state.sandboxes.length > 0,
+      okText: state.sandboxes.length ? `${state.sandboxes.length} sandbox${state.sandboxes.length === 1 ? ' exists' : 'es exist'}` : null,
+      failText: state.sandboxes.length ? null : 'no sandboxes yet',
+      action: h('button', { class: 'btn sm primary', onclick: () => openCreateSlideOver() }, '+ New sandbox'),
+    },
+    {
+      n: 4, title: 'Run a command & watch logs',
+      body: h('span', {}, 'Open the sandbox drawer to exec commands (no hidden shell — argv only), tail logs, and inspect configuration.'),
+      ok: !!runningSb,
+      okText: runningSb ? `sandbox “${esc(sbName(runningSb))}” is running` : null,
+      failText: state.sandboxes.length ? 'start a sandbox first (sandboxes idle-stop quickly on this host)' : 'create a sandbox first',
+      action: runningSb ? h('button', { class: 'btn sm', onclick: () => openDrawer(sbName(runningSb), 'console') }, `Open console: ${esc(sbName(runningSb))}`) : null,
+    },
+    {
+      n: 5, title: 'Apply a policy (optional)',
+      body: h('span', {}, 'Bundle egress allow-lists, tool allow-lists and CPU/memory limits into a reusable policy, then pick it when creating a sandbox.'),
+      ok: Object.keys(state.policies).length > 0 || Object.keys(state.bindings).length > 0,
+      okText: Object.keys(state.policies).length ? `${Object.keys(state.policies).length} polic${Object.keys(state.policies).length === 1 ? 'y' : 'ies'} defined` : null,
+      failText: 'no policies defined yet — this step is optional',
+      action: h('button', { class: 'btn sm', onclick: () => setView('policies') }, 'Go to Policies'),
+    },
+    {
+      n: 6, title: 'Watch metrics & dashboards',
+      body: h('span', {}, 'The dashboard aggregates CPU/memory across running sandboxes; each sandbox drawer has live sparklines and a metrics tab.'),
+      ok: doneAll,
+      okText: null,
+      failText: null,
+      action: h('button', { class: 'btn sm', onclick: () => setView('dashboard') }, 'Go to Dashboard'),
+    },
+  ];
+
+  if (doneAll) {
+    main.appendChild(h('div', { class: 'callout ok section' },
+      h('strong', {}, '✓ You\u2019re up and running. '),
+      'msb detected, images cached, sandbox created. Explore the Guides for credentials, egress policy and lifecycle hygiene.',
+    ));
+  }
+
+  const panel = h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Walkthrough'),
+  );
+  for (const s of steps) {
+    panel.appendChild(h('div', { class: 'step' + (s.ok ? ' done' : '') },
+      h('div', { class: 'step-num' }, s.ok ? '✓' : String(s.n)),
+      h('div', { class: 'step-body' },
+        h('div', { class: 'step-title' }, s.title),
+        h('div', { class: 'faint small' }, s.body),
+        s.ok
+          ? h('div', { class: 'step-status ok small' }, s.okText || 'done')
+          : (s.failText ? h('div', { class: 'step-status warn small' }, s.failText) : null),
+      ),
+      s.action ? h('div', { class: 'step-action' }, s.action) : null,
+    ));
+  }
+  main.appendChild(panel);
+
+  main.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'More help'),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn', onclick: () => setView('guides') }, icon('book'), 'Guides'),
+      h('button', { class: 'btn', onclick: () => setView('faq') }, icon('help'), 'FAQ'),
+      h('button', { class: 'btn', onclick: () => startTour(true) }, '▶ Replay tour'),
+    ),
+  ));
+}
+
+// ================================================================
+//  FAQ
+// ================================================================
+
+function renderFaq(main) {
+  main.appendChild(viewHeader('FAQ', 'frequently asked questions'));
+
+  const IC = '<span class="inline-code">';
+  const ci = '</span>';
+  const faqs = [
+    ['What is a sandbox here?', `Each sandbox is a <strong>microVM</strong>, not a container: its own lightweight virtual machine (Windows Hypervisor Platform on this host) with a guest kernel. That means hardware-virtualised isolation — a compromised guest process is not one kernel exploit away from the host, unlike container workloads. msb-ui is a read/write console over the local ${IC}msb${ci} CLI; nothing leaves 127.0.0.1.`],
+    ['Is msb-ui a security perimeter?', `No. msb gives you real isolation and native default-deny egress; msb-ui adds <strong>visibility</strong> (metrics, logs, audit) and <strong>convenience</strong> (policies, credentials, exec gateway). Anyone with a terminal can run ${IC}msb${ci} directly and bypass anything the UI enforces (see below). Treat msb-ui as a cockpit, not a firewall.`],
+    ['Where are registry credentials stored?', `In the <strong>OS credential store</strong> on the host — Windows Credential Manager on Windows, <strong>macOS Keychain</strong> on a Mac — via ${IC}msb registry login${ci}. They are used only at pull time by the CLI. They are never passed into the sandbox guest, never sent to this server\u2019s logs, and the UI shows only metadata (registry host, username). On macOS, msb-ui also keeps a reference copy under the ${IC}msb-ui${ci} Keychain service (secret values are never read back or displayed).`],
+    ['Does msb-ui work on macOS?', `Yes. microsandbox supports <strong>Apple Silicon Macs</strong> (isolation via Hypervisor.framework — no feature toggle needed; Intel Macs are not supported). The registry/credential feature is cross-platform: the same ${IC}msb registry login --password-stdin${ci} flow is used, stored in the macOS Keychain. The macOS paths in msb-ui were implemented defensively but not yet tested on real hardware.`],
+    ['Can I change a sandbox\u2019s network policy while it runs?', `No — msb 0.8.5 applies egress policy at <strong>create time only</strong> (${IC}--net-default${ci} / ${IC}--net-rule${ci} / ${IC}--net-strict${ci}). To change it, stop, remove, and recreate the sandbox. When you edit a bound policy in the UI, the sandbox drawer shows a <em>requires recreate</em> drift finding instead of silently ignoring the change.`],
+    ['How are tool / command allow-lists enforced?', `Honest answer: only in this UI\u2019s exec gateway. msb has no native command allow-list, so a policy\u2019s tool rules are checked when you run commands <em>through msb-ui</em> (they block with a 403 and an audit entry). Running ${IC}msb exec${ci} in a terminal bypasses them. That\u2019s why every tool rule is labelled <strong>UI-enforced</strong> while egress and limits are labelled <strong>native</strong>.`],
+    ['Why did my sandbox stop by itself?', `This host idles sandboxes out quickly (~60s without activity). A sandbox you walked away from is almost certainly <strong>Stopped</strong> — start it again. Snapshot and fork need a live runtime, so start first if either is greyed out.`],
+    ['Snapshot / image removal fails — what gives?', `A known msb 0.8.5 quirk: removing a snapshot <em>group</em> requires the ${IC}--checkpoint${ci} flag, and some removal paths report a misleading ${IC}Not authorized${ci} (a Docker Hub 401 quirk) when the real problem is a missing image. The UI\u2019s Snapshots view applies the workaround for you.`],
+    ['Why do pulls of some images fail with "Not authorized"?', `Docker Hub returns 401 for both <em>private without credentials</em> and <em>simply nonexistent</em> images. For genuinely private images, store credentials first (Security → Registry credentials); if it still fails, check the image reference exists.`],
+    ['Does msb-ui collect telemetry or phone home?', `No. It has <strong>zero npm dependencies</strong>, makes no outbound requests, binds to 127.0.0.1 only, and every mutating CLI call is written to a local append-only audit log you can read in the Security view. Event history and exec history live in your browser\u2019s localStorage.`],
+    ['Can I see who did what?', `Every mutating call made through the UI (create/start/stop/remove/exec, policy changes, pulls) is appended to a server-side audit log with timestamp, endpoint, arguments and exit code — viewable in Security → Operation audit log. It covers UI actions only; direct CLI use is not captured.`],
+    ['How do I run msb-ui?', `${IC}npm start${ci} in the msb-ui folder, then open ${IC}http://127.0.0.1:4173${ci}. No install step, no dependencies — just Node. See README.md for details.`],
+  ];
+
+  const panel = h('div', { class: 'panel section' });
+  for (const [q, a] of faqs) {
+    const det = h('details', { class: 'faq-item' },
+      h('summary', {}, q),
+      h('div', { class: 'faq-body', html: a }),
+    );
+    panel.appendChild(det);
+  }
+  main.appendChild(panel);
+
+  main.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'More help'),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn', onclick: () => setView('getstarted') }, icon('rocket'), 'Get started'),
+      h('button', { class: 'btn', onclick: () => setView('guides') }, icon('book'), 'Guides'),
+    ),
+  ));
+}
+
+// ================================================================
+//  Tour (first-run callouts)
+// ================================================================
+
+const TOUR_STEPS = [
+  {
+    sel: '.sidebar', title: 'Your workspace',
+    body: 'Everything lives here: sandboxes, images, snapshots, policies, security — plus a Help section with a guided setup, runbooks and this tour.',
+  },
+  {
+    sel: '#dash-cards', title: 'Live stats',
+    body: 'Sandbox, image and snapshot counts update every few seconds. Click a card to jump to that view.',
+  },
+  {
+    sel: '#activity-feed', title: 'Activity feed',
+    body: 'Lifecycle transitions the UI observes (create/start/stop/remove) land here in real time, stored locally in your browser.',
+  },
+  {
+    sel: '.nav-sub', title: 'Help: get started, guides & FAQ',
+    body: 'First time? The Get started page walks you through your first sandbox with live checks. Guides cover credentials, egress and lifecycle hygiene.',
+  },
+  {
+    sel: '#cli-status', title: 'CLI status',
+    body: 'msb-ui shells out to the msb CLI. This indicator shows whether it was detected and which version is in use — it re-checks periodically.',
+  },
+];
+
+let tourState = null;
+
+function startTour(force) {
+  if (!force && tourSeen()) return;
+  stopTour();
+  const steps = TOUR_STEPS.filter((s) => document.querySelector(s.sel));
+  if (!steps.length) { markTourSeen(); return; }
+  tourState = { i: 0, steps };
+  renderTourStep();
+}
+
+function stopTour() {
+  if (tourState) {
+    document.querySelectorAll('.tour-spot, .tour-callout').forEach((el) => el.remove());
+    tourState = null;
+  }
+  markTourSeen();
+}
+
+function renderTourStep() {
+  document.querySelectorAll('.tour-spot, .tour-callout').forEach((el) => el.remove());
+  const { i, steps } = tourState;
+  const step = steps[i];
+  const target = document.querySelector(step.sel);
+  if (!target) { nextTourStep(); return; }
+  target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+
+  const rect = target.getBoundingClientRect();
+  const spot = h('div', { class: 'tour-spot' });
+  Object.assign(spot.style, { left: rect.left - 6 + 'px', top: rect.top - 6 + 'px', width: rect.width + 12 + 'px', height: rect.height + 12 + 'px' });
+  document.body.appendChild(spot);
+
+  const callout = h('div', { class: 'tour-callout' },
+    h('div', { class: 'tour-step-label' }, `Tour · ${i + 1} of ${steps.length}`),
+    h('h3', {}, step.title),
+    h('p', {}, step.body),
+    h('div', { class: 'tour-actions' },
+      h('button', { class: 'btn ghost sm', onclick: () => stopTour() }, 'Skip'),
+      h('span', { class: 'spacer' }),
+      i > 0 ? h('button', { class: 'btn sm', onclick: prevTourStep }, 'Back') : null,
+      h('button', {
+        class: 'btn primary sm',
+        onclick: () => { if (i < steps.length - 1) nextTourStep(); else stopTour(); },
+      }, i < steps.length - 1 ? 'Next →' : 'Done ✓'),
+    ),
+  );
+  document.body.appendChild(callout);
+
+  // Position near the target: prefer right (or below for full-width targets).
+  const cw = 320, ch = callout.offsetHeight || 180;
+  let x = rect.right + 16, y = rect.top;
+  if (x + cw > window.innerWidth - 12) { x = Math.max(12, rect.left); y = rect.bottom + 12; }
+  if (y + ch > window.innerHeight - 12) y = Math.max(12, window.innerHeight - ch - 12);
+  callout.style.left = x + 'px';
+  callout.style.top = y + 'px';
+}
+
+function nextTourStep() { if (tourState && tourState.i < tourState.steps.length - 1) { tourState.i++; renderTourStep(); } else stopTour(); }
+function prevTourStep() { if (tourState && tourState.i > 0) { tourState.i--; renderTourStep(); } }
+
+function renderGuides(main) {
+  main.appendChild(viewHeader('Guides', 'practical runbook for this UI & microsandbox'));
+
+  main.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Table of contents'),
+    guideToc([
+      ['guide-credentials', '1 · Credentials in sandboxes'],
+      ['guide-network', '2 · Network egress policy'],
+      ['guide-lifecycle', '3 · Lifecycle hygiene'],
+      ['guide-posture', '4 · Security posture recap'],
+    ]),
+  ));
+
+  const IC = '<span class="inline-code">'; // shorthand for code spans in html strings
+  const ci = '</span>';
+
+  // ---- 1. credentials in sandboxes ----
+  main.appendChild(h('div', { class: 'panel section guide-section', id: 'guide-credentials' },
+    h('h2', {}, '1 · Using credentials with sandboxes'),
+    h('p', { html: `<strong>The model:</strong> registry credentials live on the <strong>host</strong> in the OS credential store — Windows Credential Manager on Windows, <strong>macOS Keychain</strong> on a Mac — written via ${IC}msb registry login${ci}. They are used <strong>only at pull time</strong> by the msb CLI when it fetches an image. They are <strong>never</strong> passed into the sandbox guest — not as environment variables, not on the command line, not through this UI.` }),
+
+    h('div', { class: 'callout info', html: `<strong>On macOS:</strong> microsandbox runs on <strong>Apple Silicon</strong> via Hypervisor.framework (no feature toggle; Intel Macs aren\u2019t supported). The credential flow is identical — ${IC}msb registry login --password-stdin${ci} stores the secret in the Keychain, and msb-ui additionally keeps a reference copy under the ${IC}msb-ui${ci} Keychain service. Secret values are never displayed or logged.` }),
+
+    h('h3', {}, 'Using a private image, correctly'),
+    h('ol', {},
+      h('li', { html: `<strong>Store credentials once:</strong> Security view → Registry credentials (or ${IC}msb registry login ghcr.io -u USER --password-stdin${ci}). The password travels over stdin only — never argv, never logs.` }),
+      h('li', { html: `<strong>Pull the image:</strong> Images view → Pull, or ${IC}msb pull ghcr.io/org/private-image${ci}. The CLI reads the credential from the host store automatically.` }),
+      h('li', { html: '<strong>Create the sandbox</strong> from the pulled image. The guest never sees the credential; it only sees a filesystem that was assembled on the host.' }),
+    ),
+
+    h('h3', {}, 'Why secrets inside a guest are risky'),
+    h('ul', {},
+      h('li', { html: `<strong>Anything inside the guest is observable through this UI and the CLI:</strong> anything you exec is echoed in the console, its output lands in the logs tail, and environment variables are readable via ${IC}msb exec &lt;name&gt; -- env${ci}.` }),
+      h('li', { html: '<strong>argv is visible host-side:</strong> anything you pass on a command line can show up in the audit log, the host process list, and shell history.' }),
+    ),
+
+    h('h3', {}, 'Recommended patterns'),
+    h('ul', {},
+      h('li', { html: '<strong>Inject deliberately, at your own boundary:</strong> if a workload genuinely needs a token, hand it to the guest from your own secret broker — short-lived and scoped — not from a long-lived host credential.' }),
+      h('li', { html: '<strong>Keep them short-lived:</strong> prefer expiring tokens over static passwords; a credential that leaks into a snapshot is leaked forever.' }),
+      h('li', { html: `<strong>Rotate:</strong> ${IC}msb registry logout${ci} then re-login — anything baked into an image layer or checkpoint at build time survives rotation.` }),
+    ),
+
+    h('div', { class: 'callout warn', html: '<strong>Snapshot caution:</strong> a snapshot captures the sandbox disk (and optionally memory). If a guest ever obtained a secret, snapshotting it preserves it — treat snapshots of credentialed workloads like backups of secrets.' }),
+  ));
+
+  // ---- 2. network egress policy ----
+  main.appendChild(h('div', { class: 'panel section guide-section', id: 'guide-network' },
+    h('h2', {}, '2 · Network egress allow-lists'),
+    h('p', { html: `<strong>Enforcement is native.</strong> msb 0.8.5 applies egress policy inside the microVM stack at <strong>sandbox creation</strong> — default-deny with DNS-mapping + TLS-SNI classification. The UI\u2019s allow-list panel stores your <em>intent</em> per sandbox name; it does not add its own firewall. Verified live: allowed domains get real responses, denied ones are refused at the guest edge with HTTP ${IC}403 network_policy_denied${ci}.` }),
+
+    h('h3', {}, 'The create-time flags'),
+    codeBlock('msb create --name web --net-default deny \\\n         --net-rule allow@api.github.com \\\n         --net-rule "allow@*.python.org" \\\n         --net-strict \\\n         ubuntu'),
+    h('ul', {},
+      h('li', { html: `${IC}--net-default deny${ci} — everything blocked unless a rule allows it (pair with ${IC}--no-net${ci} for a fully air-gapped sandbox).` }),
+      h('li', { html: `${IC}--net-rule allow@&lt;domain&gt;${ci} — allow a domain (wildcards and ${IC}allow@dns${ci} supported). Matching is DNS-name based, not IP-based.` }),
+      h('li', { html: `${IC}--net-strict${ci} (default on) — no fallback to raw access.` }),
+    ),
+
+    h('h3', {}, 'What create-time-only means in practice'),
+    h('ul', {},
+      h('li', { html: 'There is no msb command to change a running sandbox\u2019s network policy. To change it, <strong>stop, remove, and recreate</strong> with the new policy.' }),
+      h('li', { html: 'Editing a policy in the Security view updates stored intent — <strong>recreate the sandbox to apply it</strong>. The sandbox drawer\u2019s security tab shows the effective policy of a running sandbox.' }),
+      h('li', { html: 'Raw-IP egress: the TCP connection may open, but no request data flows — HTTP(S)-style access to unlisted destinations is effectively blocked, though the boundary is DNS/SNI-based rather than IP-packet-based. Don\u2019t treat it as an IP firewall.' }),
+    ),
+
+    h('h3', {}, 'Combining allow-lists with private registries'),
+    h('p', { html: `Pulls happen <strong>on the host</strong>, outside the sandbox\u2019s network policy — an allow-list never blocks or enables a pull, and registry credentials are never needed inside the guest. A tight pattern: create the sandbox with ${IC}--net-default deny --net-rule allow@&lt;only-what-it-calls&gt;${ci}, so even a compromised guest can only reach the specific APIs it was built for, regardless of what was baked into its (possibly private) image.` }),
+  ));
+
+  // ---- 3. lifecycle hygiene ----
+  main.appendChild(h('div', { class: 'panel section guide-section', id: 'guide-lifecycle' },
+    h('h2', {}, '3 · Sandbox lifecycle hygiene'),
+
+    h('h3', {}, 'Idle-stop on this host'),
+    h('p', { html: 'Sandboxes here idle-stop quickly (~60s without activity). A sandbox you walked away from is probably <strong>Stopped</strong> — start it again before snapshotting or forking, both of which need a live runtime.' }),
+
+    h('h3', {}, 'stop vs snapshot vs fork'),
+    h('ul', {},
+      h('li', { html: `${IC}stop${ci} — shuts the guest down, keeps disk. Start again later; state persists.` }),
+      h('li', { html: `${IC}snap create${ci} — captures disk (and optionally memory) into a named group <em>before</em> risky experiments. Restore brings a sandbox back from a checkpoint.` }),
+      h('li', { html: `${IC}fork${ci} — spawns a copy-on-write child of a <strong>running</strong> sandbox. If the source has host-backed resources (gateway/network policy), the CLI requires ${IC}--dangerously-inherit-resources${ci} — only opt in when you understand the child will inherit those.` }),
+    ),
+
+    h('h3', {}, 'Safe removal'),
+    h('ul', {},
+      h('li', { html: `Plain ${IC}msb rm${ci} refuses a running sandbox. In this UI, Remove on a running sandbox goes through a <strong>“Stop it and remove?”</strong> confirm and uses the CLI\u2019s stop-then-remove flow.` }),
+      h('li', { html: 'Removal is destructive and <strong>not</strong> undoable — snapshots are the way to keep a restore point.' }),
+    ),
+
+    h('h3', {}, 'Snapshot group removal workaround (CLI bug)'),
+    h('div', { class: 'callout warn', html: `<strong>Known bug:</strong> on Windows, ${IC}msb snap remove${ci} can fail on non-empty groups with ${IC}os error 145 (directory not empty)${ci} or ${IC}os error 5 (access denied)${ci}. The UI surfaces the CLI error verbatim. Workaround: remove checkpoints <strong>individually</strong> (each uses ${IC}--checkpoint${ci}), or delete the leftover group directory under the microsandbox data dir — ${IC}msb snap list${ci} recovers cleanly afterwards.` }),
+  ));
+
+  // ---- 4. security posture recap ----
+  main.appendChild(h('div', { class: 'panel section guide-section', id: 'guide-posture' },
+    h('h2', {}, '4 · Security posture recap'),
+
+    h('h3', {}, 'Isolation model'),
+    h('p', { html: 'Each sandbox is a <strong>hardware-virtualized microVM</strong> (Windows Hypervisor Platform) with its own kernel. Escaping one requires breaking the hypervisor — a much higher bar than container isolation. This is the right substrate for untrusted workloads.' }),
+
+    h('h3', {}, 'What the audit log covers'),
+    h('ul', {},
+      h('li', { html: '<strong>Covers:</strong> every <em>mutating</em> CLI call made <em>through this UI</em> — timestamp, action, arguments, exit code, duration. Secret-looking flag values are redacted.' }),
+      h('li', { html: '<strong>Doesn\u2019t cover:</strong> msb used directly in a terminal, other tools, or anything happening <em>inside</em> a guest. It is an operator aid, not a tamper-proof compliance record — it lives on the same host as everything else.' }),
+    ),
+
+    h('h3', {}, 'What remains your responsibility'),
+    h('ul', {},
+      h('li', { html: 'The UI\u2019s API has <strong>no authentication</strong> — any local process can reach 127.0.0.1:4173. Keep the machine trusted, or don\u2019t expose the port.' }),
+      h('li', { html: 'Policy on sandboxes created <em>outside</em> this UI is whatever their creator set — check the drawer\u2019s security tab.' }),
+      h('li', { html: 'Host hygiene (Windows updates, hypervisor config, disk encryption) and guest-side secrets are yours — see sections 1 and 3 above.' }),
+    ),
+
+    h('div', { class: 'callout ok', html: '<strong>Bottom line:</strong> msb gives you strong isolation and real default-deny egress; this UI adds visibility (metrics, logs, audit) and convenience — not a security perimeter of its own.' }),
+  ));
+}
+
+async function boot() {
+  renderNav();
+  setView('dashboard');
+  await refreshStatus();
+  await Promise.all([pollSandboxes(), pollImages(), pollSnapshots(), pollNetPolicies(), pollPolicies()]);
+  setView(state.view);
+
+  setInterval(pollSandboxes, 3000);
+  setInterval(pollMetrics, 5000);
+  setInterval(pollImages, 30000);
+  setInterval(pollSnapshots, 30000);
+  setInterval(pollPolicies, 15000);
+  setInterval(refreshStatus, 15000);
+
+  // First-run tour (once; replayable from Get started / FAQ).
+  if (!tourSeen()) setTimeout(() => startTour(false), 900);
+}
+
+// cleanup hooks when drawer changes tab / closes
+const origOpenDrawer = openDrawer;
+openDrawer = function (name, tab) {
+  if (state.__stopLive) state.__stopLive();
+  if (state.__stopLogs) state.__stopLogs();
+  origOpenDrawer(name, tab);
+};
+
+// Escape closes slideover/drawer
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    $('#slideover').classList.add('hidden');
+    if (state.drawer) closeDrawerWrap();
+  }
+});
+
+boot();

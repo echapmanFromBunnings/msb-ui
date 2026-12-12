@@ -1,0 +1,860 @@
+'use strict';
+
+/**
+ * msb-ui — zero-dependency local web UI for the microsandbox `msb` CLI.
+ *
+ * Serves the static frontend from ./public and a REST API that shells out to
+ * `msb` (see lib/msb.js). Every mutating call is recorded to an append-only
+ * audit log (lib/audit.js). Binds to 127.0.0.1 only.
+ */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const msb = require('./lib/msb');
+const audit = require('./lib/audit');
+const creds = require('./lib/creds');
+
+const PORT = Number(process.env.PORT || 4173);
+const HOST = '127.0.0.1';
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+// ---------------------------------------------------------------- helpers
+
+function sendJson(res, status, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(data),
+    'Cache-Control': 'no-store',
+  });
+  res.end(data);
+}
+
+function fail(res, status, message, extra = {}) {
+  sendJson(res, status, { error: message, ...extra });
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 64 * 1024) {
+        reject(new Error('body too large'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      if (!body) return resolve({});
+      try {
+        resolve(JSON.parse(body));
+      } catch {
+        reject(new Error('invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+// Docker Hub returns 401 "Not authorized" for missing library images (before
+// any auth check), which is misleading. Augment such CLI errors with a hint.
+function augmentCliError(message) {
+  if (/not authorized/i.test(message) && /docker\.io|index\.docker\.io/i.test(message)) {
+    return `${message}\n\nHint: this is usually "image not found", not a credentials problem — Docker Hub returns 401 for missing library images. Check the image reference (e.g. "python", "ubuntu", "ghcr.io/org/image:tag").`;
+  }
+  return message;
+}
+
+// Translate an adapter result into an HTTP response.
+// res: { notInstalled, code, stdout, stderr, timedOut, json? }
+function cliResult(res) {
+  if (res.notInstalled) {
+    return { status: 503, body: { error: 'MSB_NOT_INSTALLED', message: res.stderr } };
+  }
+  if (res.timedOut) {
+    return { status: 504, body: { error: 'TIMEOUT', message: 'msb command timed out', stderr: res.stderr } };
+  }
+  if (res.code !== 0) {
+    return {
+      status: 500,
+      body: {
+        error: 'CLI_ERROR',
+        message: augmentCliError(res.stderr || `msb exited with code ${res.code}`),
+        exitCode: res.code,
+      },
+    };
+  }
+  return null; // success
+}
+
+/**
+ * Run msb and record the invocation in the audit log.
+ * `action` labels the operation for the audit viewer; pass null for reads.
+ * Args are redacted in the audit entry when the preceding flag looks secret-ish
+ * (e.g. --password, --token, --secret). Values passed via stdin are never logged.
+ */
+const SECRET_FLAG_RE = /(password|passwd|token|secret|apikey|api-key)/i;
+function redactArgs(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    const prev = out.length ? String(args[i - 1] ?? '') : '';
+    if (!a.startsWith('-') && prev.startsWith('-') && SECRET_FLAG_RE.test(prev)) {
+      out.push('[redacted]');
+    } else {
+      out.push(a);
+    }
+  }
+  return out;
+}
+
+async function run(action, args, opts = {}) {
+  const started = Date.now();
+  const res = await msb.runMsb(args, opts);
+  if (action) {
+    audit.append({
+      action,
+      args: redactArgs(args),
+      ok: !res.notInstalled && res.code === 0,
+      exitCode: res.code,
+      durationMs: Date.now() - started,
+      stderr: res.stderr ? res.stderr.slice(0, 500) : undefined,
+    });
+  }
+  return res;
+}
+
+// ------------------------------------------------------- net policy store
+
+const NET_POLICY_FILE = path.join(__dirname, 'data', 'net-policies.json');
+// Domain: exact host, or *.suffix (>=2 labels). No paths, no wildcards beyond leading *.
+const DOMAIN_RE = /^(?:\*\.)?[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
+
+function loadNetPolicies() {
+  try {
+    return JSON.parse(fs.readFileSync(NET_POLICY_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveNetPolicies(policies) {
+  fs.mkdirSync(path.dirname(NET_POLICY_FILE), { recursive: true });
+  fs.writeFileSync(NET_POLICY_FILE, JSON.stringify(policies, null, 2));
+}
+
+/** Translate a policy { mode: 'open'|'allowlist'|'deny', domains: [] } into CLI flags. */
+function netPolicyArgs(policy) {
+  if (!policy || policy.mode === 'open' || !policy.mode) return [];
+  if (policy.mode === 'deny') return ['--no-net'];
+  // allowlist: default-deny egress, allow DNS + each domain.
+  const args = ['--net-default', 'deny', '--net-rule', 'allow@dns'];
+  for (const d of policy.domains || []) args.push('--net-rule', `allow@${d}`);
+  return args;
+}
+
+function validName(name) {
+  return NAME_RE.test(name);
+}
+
+// ---------------------------------------------------------------- routes
+
+const routes = [];
+function route(method, pattern, handler) {
+  routes.push({ method, pattern, handler });
+}
+
+// GET /api/status — availability probe + version
+route('GET', /^\/api\/status$/, async (req, res) => {
+  const p = await msb.probe();
+  sendJson(res, 200, { installed: p.installed, version: p.version, binPath: p.binPath });
+});
+
+// GET /api/sandboxes — list sandboxes
+route('GET', /^\/api\/sandboxes$/, async (req, res) => {
+  const r = await msb.runMsbJson(['ls'], { timeoutMs: 20000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { sandboxes: r.json ?? null, raw: r.stdout });
+});
+
+// GET /api/sandboxes/:name/inspect
+route('GET', /^\/api\/sandboxes\/([^/]+)\/inspect$/, async (req, res, m) => {
+  const name = decodeURIComponent(m[1]);
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  const r = await msb.runMsbJson(['inspect', name], { timeoutMs: 20000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { inspect: r.json ?? null, raw: r.stdout });
+});
+
+// GET /api/sandboxes/:name/metrics
+route('GET', /^\/api\/sandboxes\/([^/]+)\/metrics$/, async (req, res, m) => {
+  const name = decodeURIComponent(m[1]);
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  const r = await msb.runMsbJson(['metrics', name], { timeoutMs: 20000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { metrics: r.json ?? null, raw: r.stdout });
+});
+
+// GET /api/sandboxes/:name/logs?tail=N — captured sandbox output
+route('GET', /^\/api\/sandboxes\/([^/]+)\/logs$/, async (req, res, m, url) => {
+  const name = decodeURIComponent(m[1]);
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  const tail = Math.min(parseInt(url.searchParams.get('tail') || '300', 10) || 300, 5000);
+  const r = await run(null, ['logs', name, '--tail', String(tail)], { timeoutMs: 20000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { logs: r.stdout, stderr: r.stderr });
+});
+
+// POST /api/sandboxes/:name/start|stop|remove
+route('POST', /^\/api\/sandboxes\/([^/]+)\/(start|stop|remove)$/, async (req, res, m) => {
+  const name = decodeURIComponent(m[1]);
+  const action = m[2];
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  const body = await readBody(req).catch(() => ({}));
+  const args = [action === 'remove' ? 'rm' : action, name];
+  if (action === 'remove' && body.force) args.push('--force');
+  if (action === 'stop') args.push('--timeout', '10');
+  const r = await run(`${action} sandbox`, args, { timeoutMs: 120000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  if (action === 'remove') {
+    const bindings = loadBindings();
+    if (bindings[name]) { delete bindings[name]; saveBindings(bindings); }
+  }
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
+});
+
+// POST /api/sandboxes/:name/fork — { name } fork a running sandbox (CoW child)
+route('POST', /^\/api\/sandboxes\/([^/]+)\/fork$/, async (req, res, m) => {
+  const name = decodeURIComponent(m[1]);
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  if (!body.name || !validName(body.name)) return fail(res, 400, 'Valid destination "name" is required');
+  const forkArgs = ['fork', name, '--name', body.name];
+  // Sandboxes created with a network policy use the host-backed gateway; the CLI
+  // refuses to inherit those unless explicitly authorized.
+  if (body.inheritResources === true) forkArgs.push('--dangerously-inherit-resources');
+  const r = await run('fork sandbox', forkArgs, { timeoutMs: 120000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
+});
+
+// POST /api/sandboxes — create (boot) a sandbox:
+// { name?, image, netPolicy?: 'open'|'allowlist'|'deny', domains?: [], security?, cpus?, memory? }
+// A stored net policy for the name is applied when the body omits one.
+route('POST', /^\/api\/sandboxes$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const { name, image } = body;
+  if (!image || typeof image !== 'string') return fail(res, 400, 'image is required');
+  if (name !== undefined && (typeof name !== 'string' || !validName(name))) {
+    return fail(res, 400, 'Invalid name');
+  }
+  let policy = body.netPolicy;
+  if (policy !== undefined && !['open', 'allowlist', 'deny'].includes(policy)) {
+    return fail(res, 400, 'netPolicy must be open, allowlist, or deny');
+  }
+  let domains = Array.isArray(body.domains) ? body.domains : [];
+  if (policy === undefined) {
+    const stored = loadNetPolicies()[name];
+    if (stored) {
+      policy = stored.mode;
+      domains = stored.domains || [];
+    }
+  }
+  const badDomain = domains.find((d) => typeof d !== 'string' || !DOMAIN_RE.test(d));
+  if (badDomain) return fail(res, 400, `Invalid domain entry: ${badDomain}`);
+  if (body.security !== undefined && !['default', 'restricted'].includes(body.security)) {
+    return fail(res, 400, 'security must be default or restricted');
+  }
+  // A policy object (policyId) supersedes ad-hoc net fields and can supply limits.
+  let policyObj = null;
+  let effCpus = body.cpus ? Number(body.cpus) : null;
+  let effMemory = body.memory ? String(body.memory).trim() : null;
+  if (body.policyId) {
+    policyObj = loadPolicies()[String(body.policyId).toLowerCase()];
+    if (!policyObj) return fail(res, 400, `Unknown policy: ${body.policyId}`);
+    if (policyObj.egress.mode !== 'open') { policy = policyObj.egress.mode; domains = policyObj.egress.domains || []; }
+    if (effCpus == null) effCpus = policyObj.limits?.cpus ?? null;
+    if (!effMemory) effMemory = policyObj.limits?.memory || null;
+    if (!name) return fail(res, 400, 'An explicit name is required when applying a policy (the binding is recorded per sandbox name)');
+  }
+  const args = ['create'];
+  if (name) args.push('--name', name);
+  args.push(...netPolicyArgs({ mode: policy, domains }));
+  if (body.security) args.push('--security', body.security);
+  if (effCpus) args.push('--cpus', String(effCpus));
+  if (effMemory) args.push('--memory', effMemory);
+  args.push(image);
+  const r = await run('create sandbox', args, { timeoutMs: 300000 }); // first pull can be slow
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  if (policyObj) {
+    const bindings = loadBindings();
+    bindings[name] = { policyId: policyObj.id, boundAt: new Date().toISOString() };
+    saveBindings(bindings);
+    audit.append({ action: 'apply policy', args: [name, policyObj.id], ok: true, exitCode: null, durationMs: 0 });
+  }
+  sendJson(res, 200, { ok: true, appliedPolicy: policy || 'open', policyId: policyObj?.id || null, stdout: r.stdout, stderr: r.stderr });
+});
+
+// ------------------------------------------------------- net policies
+
+// GET /api/net-policies — all stored per-sandbox policies
+route('GET', /^\/api\/net-policies$/, async (req, res) => {
+  sendJson(res, 200, { policies: loadNetPolicies() });
+});
+
+// GET/PUT /api/net-policies/:name — stored policy for a sandbox name.
+// Applied the next time a sandbox with that name is created via the UI
+// (network policy is fixed at sandbox creation by the CLI; see DECISIONS.md).
+route('GET', /^\/api\/net-policies\/([^/]+)$/, async (req, res, m) => {
+  const name = decodeURIComponent(m[1]);
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  sendJson(res, 200, { policy: loadNetPolicies()[name] || { mode: 'open', domains: [], stored: false } });
+});
+
+route('PUT', /^\/api\/net-policies\/([^/]+)$/, async (req, res, m) => {
+  const name = decodeURIComponent(m[1]);
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const { mode, domains } = body;
+  if (!['open', 'allowlist', 'deny'].includes(mode)) {
+    return fail(res, 400, 'mode must be open, allowlist, or deny');
+  }
+  const list = Array.isArray(domains) ? domains : [];
+  const badDomain = list.find((d) => typeof d !== 'string' || !DOMAIN_RE.test(d));
+  if (badDomain) return fail(res, 400, `Invalid domain entry: ${badDomain}`);
+  const policies = loadNetPolicies();
+  policies[name] = { mode, domains: list, updatedAt: new Date().toISOString() };
+  saveNetPolicies(policies);
+  // Pure host-side bookkeeping (no CLI call); still audited.
+  audit.append({
+    action: 'set net policy',
+    args: [name, mode, ...list],
+    ok: true,
+    exitCode: null,
+    durationMs: 0,
+  });
+  sendJson(res, 200, { ok: true, policy: policies[name] });
+});
+
+// DELETE /api/net-policies/:name
+route('DELETE', /^\/api\/net-policies\/([^/]+)$/, async (req, res, m) => {
+  const name = decodeURIComponent(m[1]);
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  const policies = loadNetPolicies();
+  delete policies[name];
+  saveNetPolicies(policies);
+  audit.append({ action: 'clear net policy', args: [name], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { ok: true });
+});
+
+// ------------------------------------------------ policy objects (enterprise)
+//
+// Named, reusable policy objects bundling egress rules, tool (command) rules
+// and resource limits. Stored as JSON under data/. Every mutation is audited.
+// Enforcement is honest:
+//   - egress  -> native CLI flags at create time (--net-default/--net-rule)
+//   - limits  -> native CLI flags at create time (--cpus/--memory)
+//   - tools   -> msb has NO native command allow-list; enforced at this UI's
+//                exec gateway only. Running `msb exec` in a terminal bypasses
+//                it, so tool rules are labelled "UI-enforced (advisory)".
+
+const POLICY_FILE = path.join(__dirname, 'data', 'policies.json');
+const SANDBOX_POLICY_FILE = path.join(__dirname, 'data', 'sandbox-policies.json');
+const POLICY_ID_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/i;
+const TOOL_RE = /^[A-Za-z0-9._+-]{1,64}$/;
+const MEMORY_RE = /^\d+(M|G|Mi|Gi)$/i;
+
+function loadJsonFile(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+function saveJsonFile(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(obj, null, 2));
+}
+function loadPolicies() { return loadJsonFile(POLICY_FILE, {}); }
+function savePolicies(p) { saveJsonFile(POLICY_FILE, p); }
+function loadBindings() { return loadJsonFile(SANDBOX_POLICY_FILE, {}); }
+function saveBindings(b) { saveJsonFile(SANDBOX_POLICY_FILE, b); }
+
+/** Validate + normalize a policy payload. Returns { ok, policy } or { errors }. */
+function normalizePolicy(input) {
+  const errors = [];
+  const eg = input.egress || {};
+  const mode = eg.mode || 'open';
+  if (!['open', 'allowlist', 'deny'].includes(mode)) errors.push('egress.mode must be open, allowlist, or deny');
+  const domains = Array.isArray(eg.domains) ? eg.domains : [];
+  for (const d of domains) {
+    if (typeof d !== 'string' || !DOMAIN_RE.test(d)) errors.push(`invalid egress domain: ${d}`);
+  }
+  const tl = input.tools || {};
+  const toolMode = tl.mode || 'off';
+  if (!['off', 'allow', 'deny'].includes(toolMode)) errors.push('tools.mode must be off, allow, or deny');
+  const commands = Array.isArray(tl.commands) ? tl.commands : [];
+  for (const c of commands) {
+    if (typeof c !== 'string' || !TOOL_RE.test(c)) errors.push(`invalid tool entry: ${c}`);
+  }
+  if (toolMode !== 'off' && !commands.length) errors.push(`tools.${toolMode} mode needs at least one command`);
+  const lm = input.limits || {};
+  let cpus = lm.cpus != null ? Number(lm.cpus) : null;
+  if (cpus != null && !(Number.isInteger(cpus) && cpus >= 1 && cpus <= 64)) errors.push('limits.cpus must be an integer 1-64');
+  let memory = lm.memory != null ? String(lm.memory) : null;
+  if (memory !== null && !MEMORY_RE.test(memory)) errors.push('limits.memory must look like 512M or 1G');
+  if (errors.length) return { errors };
+  return {
+    ok: true,
+    policy: {
+      egress: { mode, domains: [...new Set(domains.map((d) => d.toLowerCase()))].sort() },
+      tools: { mode: toolMode, commands: [...new Set(commands.map((c) => c.toLowerCase()))].sort() },
+      limits: { cpus, memory },
+    },
+  };
+}
+
+/**
+ * Check an exec request against a bound policy's tool rules.
+ * Returns { blocked: true, reason } or { blocked: false }.
+ * Best-effort by nature: for `sh -c '<script>'` the script is split on
+ * control operators and each segment's program checked.
+ */
+function policyToolCheck(policy, tokens, script) {
+  if (!policy || !policy.tools || policy.tools.mode === 'off') return { blocked: false };
+  const list = new Set((policy.tools.commands || []).map((c) => c.toLowerCase()));
+  const cmds = [];
+  const baseOf = (cmd) => String(cmd).replace(/^.*[\\/]/, '').toLowerCase();
+  const isShell = (tokens[0] === 'sh' || tokens[0] === 'bash') && tokens[1] === '-c';
+  if (isShell) {
+    // check each command inside the script, not the shell itself
+    for (const seg of String(script || '').split(/(?:\|\||&&|[;&\n])|(?<=\|)/)) {
+      const t = seg.trim().split(/\s+/).find((x) => x && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(x) && !x.startsWith('-'));
+      if (t) cmds.push(baseOf(t));
+    }
+    if (!cmds.length) cmds.push(baseOf(tokens[0]));
+  } else {
+    cmds.push(baseOf(tokens[0]));
+  }
+  if (policy.tools.mode === 'allow') {
+    const bad = cmds.find((c) => !list.has(c));
+    if (bad) return { blocked: true, reason: `"${bad}" is not in the tool allow-list` };
+  } else {
+    const hit = cmds.find((c) => list.has(c));
+    if (hit) return { blocked: true, reason: `"${hit}" is on the tool deny-list` };
+  }
+  return { blocked: false };
+}
+
+// GET /api/policies — all policy objects + sandbox bindings
+route('GET', /^\/api\/policies$/, async (req, res) => {
+  sendJson(res, 200, { policies: loadPolicies(), bindings: loadBindings() });
+});
+
+// POST /api/policies — create a policy object
+route('POST', /^\/api\/policies$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const id = typeof body.id === 'string' ? body.id.toLowerCase() : '';
+  if (!POLICY_ID_RE.test(id)) return fail(res, 400, 'id must match [a-z0-9][a-z0-9._-]{0,62}');
+  const policies = loadPolicies();
+  if (policies[id]) return fail(res, 409, `Policy "${id}" already exists`);
+  const norm = normalizePolicy(body);
+  if (!norm.ok) return fail(res, 400, 'Invalid policy: ' + norm.errors.join('; '));
+  policies[id] = {
+    id,
+    label: typeof body.label === 'string' ? body.label.slice(0, 200) : '',
+    ...norm.policy,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  savePolicies(policies);
+  audit.append({ action: 'policy create', args: [id, norm.policy.egress.mode, ...norm.policy.egress.domains], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { ok: true, policy: policies[id] });
+});
+
+// PUT /api/policies/:id — update a policy object
+route('PUT', /^\/api\/policies\/([^/]+)$/, async (req, res, m) => {
+  const id = decodeURIComponent(m[1]).toLowerCase();
+  if (!POLICY_ID_RE.test(id)) return fail(res, 400, 'Invalid policy id');
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const policies = loadPolicies();
+  if (!policies[id]) return fail(res, 404, `Policy "${id}" not found`);
+  const norm = normalizePolicy(body);
+  if (!norm.ok) return fail(res, 400, 'Invalid policy: ' + norm.errors.join('; '));
+  policies[id] = {
+    ...policies[id],
+    label: typeof body.label === 'string' ? body.label.slice(0, 200) : (policies[id].label || ''),
+    ...norm.policy,
+    updatedAt: new Date().toISOString(),
+  };
+  savePolicies(policies);
+  audit.append({ action: 'policy update', args: [id], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { ok: true, policy: policies[id] });
+});
+
+// DELETE /api/policies/:id — remove a policy object and its bindings
+route('DELETE', /^\/api\/policies\/([^/]+)$/, async (req, res, m) => {
+  const id = decodeURIComponent(m[1]).toLowerCase();
+  const policies = loadPolicies();
+  if (!policies[id]) return fail(res, 404, `Policy "${id}" not found`);
+  delete policies[id];
+  savePolicies(policies);
+  const bindings = loadBindings();
+  let unbound = 0;
+  for (const [sb, b] of Object.entries(bindings)) {
+    if (b.policyId === id) { delete bindings[sb]; unbound++; }
+  }
+  saveBindings(bindings);
+  audit.append({ action: 'policy delete', args: [id, `${unbound} binding(s) cleared`], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { ok: true, unbound });
+});
+
+// GET /api/sandboxes/:name/policy — binding + effective policy + drift vs inspect
+route('GET', /^\/api\/sandboxes\/([^/]+)\/policy$/, async (req, res, m) => {
+  const name = decodeURIComponent(m[1]);
+  if (!validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  const binding = loadBindings()[name];
+  if (!binding) return sendJson(res, 200, { bound: false });
+  const policy = loadPolicies()[binding.policyId] || null;
+  const result = { bound: true, policyId: binding.policyId, boundAt: binding.boundAt, policy, drift: [], inspectError: null };
+  // Compare policy intent against the sandbox's actual (inspect) config.
+  const r = await msb.runMsbJson(['inspect', name], { timeoutMs: 20000 });
+  if (r.code !== 0 || !r.json) {
+    result.inspectError = (r.stderr || 'inspect failed').slice(0, 300);
+    return sendJson(res, 200, result);
+  }
+  const cfg = r.json.config || {};
+  if (policy) {
+    // msb 0.8.5 nests resource limits under config.resources.
+    const res = cfg.resources || {};
+    const effCpus = res.cpus != null ? Number(res.cpus) : null;
+    const memMib = res.memory_mib != null ? Number(res.memory_mib) : null;
+    if (policy.limits.cpus != null && effCpus != null && effCpus !== Number(policy.limits.cpus)) {
+      result.drift.push({ field: 'vCPUs', effective: String(effCpus), policy: String(policy.limits.cpus), note: 'requires recreate' });
+    }
+    const memMatch = policy.limits.memory ? /^(\d+)(M|G|Mi|Gi)$/i.exec(policy.limits.memory) : null;
+    const polMemMib = memMatch ? parseInt(memMatch[1], 10) * (/^G/i.test(memMatch[2]) ? 1024 : 1) : null;
+    if (polMemMib != null && memMib != null && memMib !== polMemMib) {
+      result.drift.push({ field: 'memory', effective: memMib + ' MiB', policy: policy.limits.memory, note: 'requires recreate' });
+    }
+    const net = cfg.network || {};
+    const pol = net.policy || {};
+    const egressDefault = pol.default_egress || (net.enabled === false ? 'disabled' : 'implicit');
+    const effectiveDeny = net.enabled === false || egressDefault === 'deny';
+    if (policy.egress.mode === 'allowlist' && !effectiveDeny) {
+      result.drift.push({ field: 'egress', effective: 'open', policy: 'allow-list', note: 'requires recreate' });
+    } else if (policy.egress.mode === 'deny' && net.enabled !== false) {
+      result.drift.push({ field: 'egress', effective: 'enabled', policy: 'deny', note: 'requires recreate' });
+    }
+  }
+  sendJson(res, 200, result);
+});
+
+function pickVal(obj, ...keys) {
+  for (const k of keys) {
+    if (obj == null) return null;
+    if (obj[k] != null) return obj[k];
+    for (const [kk, vv] of Object.entries(obj)) {
+      if (kk.toLowerCase() === k.toLowerCase() && vv != null) return vv;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------- registries
+
+// GET /api/registries — configured registry credentials (metadata only)
+route('GET', /^\/api\/registries$/, async (req, res) => {
+  // No --format json on this subcommand; return the table as text.
+  const r = await msb.runMsb(['registry', 'list'], { timeoutMs: 20000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  const backend = { os: creds.platform(), store: creds.storeName(), uiManaged: creds.uiManaged() };
+  // On macOS also report the UI-managed Keychain entry (existence/username
+  // only — the secret is never read back or returned).
+  let uiEntry = null;
+  if (creds.uiManaged()) {
+    const regHosts = [...new Set((r.stdout.match(/[A-Za-z0-9][A-Za-z0-9.\-_:\/]*[A-Za-z0-9]/g) || []))]
+      .filter((s) => s.includes('.'));
+    uiEntry = [];
+    for (const reg of regHosts) {
+      const found = await creds.lookup(reg);
+      if (found) uiEntry.push({ registry: found.registry, username: found.username });
+    }
+  }
+  sendJson(res, 200, { raw: r.stdout, backend, uiEntry });
+});
+
+// POST /api/registries/login — { registry, username, password }
+// Password is sent over stdin only (never argv, never audit log, never UI output).
+route('POST', /^\/api\/registries\/login$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const { registry, username, password } = body;
+  if (!registry || !/^[A-Za-z0-9][A-Za-z0-9.\-_:\/]*$/.test(registry)) {
+    return fail(res, 400, 'registry hostname is required (e.g. ghcr.io)');
+  }
+  if (!username || typeof username !== 'string') return fail(res, 400, 'username is required');
+  if (!password || typeof password !== 'string') return fail(res, 400, 'password is required');
+  const r = await run('registry login', ['registry', 'login', registry, '--username', username, '--password-stdin'], {
+    timeoutMs: 30000,
+    input: password,
+  });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  // macOS: keep a UI-managed Keychain reference copy (best effort — the msb
+  // CLI's own keyring entry is authoritative; a failed copy must not fail
+  // the login). The secret travels via stdin only, never argv or the audit log.
+  let uiCopy = null;
+  if (creds.uiManaged()) {
+    const saved = await creds.save(registry, username, password);
+    uiCopy = saved.ok ? 'stored' : 'failed';
+    if (!saved.ok) audit.append({ action: 'registry keychain copy', args: ['registry', registry, '-u', username], ok: false, exitCode: null, stderr: saved.reason });
+  }
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr, uiCopy });
+});
+
+// DELETE /api/registries/:registry — logout (remove stored credential)
+route('DELETE', /^\/api\/registries\/([^/]+)$/, async (req, res, m) => {
+  const registry = decodeURIComponent(m[1]);
+  if (!/^[A-Za-z0-9][A-Za-z0-9.\-_:\/]*$/.test(registry)) return fail(res, 400, 'Invalid registry hostname');
+  const r = await run('registry logout', ['registry', 'logout', registry], { timeoutMs: 30000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  // macOS: drop the UI-managed Keychain entry too (best effort).
+  if (creds.uiManaged()) await creds.remove(registry);
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
+});
+
+// POST /api/exec — { name, command } run a command in a sandbox
+route('POST', /^\/api\/exec$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const { name, command } = body;
+  if (!name || !validName(name)) return fail(res, 400, 'Invalid sandbox name');
+  if (!command || typeof command !== 'string' || !command.trim()) {
+    return fail(res, 400, 'command is required');
+  }
+  // --no-tty keeps output pipe-friendly (no ANSI, no interactive shell).
+  // Convenience: `sh -c "<script>"` / `bash -c "<script>"` passes the rest of the
+  // line as one argument so pipelines and quoting work from a single-line input.
+  const tokens = command.trim().split(/\s+/).filter(Boolean);
+  let execArgs;
+  let shellScript = null;
+  if ((tokens[0] === 'sh' || tokens[0] === 'bash') && tokens[1] === '-c') {
+    let rest = command.trim().slice(`${tokens[0]} ${tokens[1]}`.length).trim();
+    // rest is passed as a single argv element, so outer quotes the user typed
+    // are redundant and would be treated literally — strip one matching layer.
+    if ((rest.startsWith('"') && rest.endsWith('"')) || (rest.startsWith("'") && rest.endsWith("'"))) {
+      rest = rest.slice(1, -1);
+    }
+    shellScript = rest;
+    execArgs = ['exec', name, '--no-tty', '--', tokens[0], '-c', rest];
+  } else {
+    execArgs = ['exec', name, '--no-tty', '--', ...tokens];
+  }
+  // Policy enforcement: tool allow/deny lists are enforced at this gateway.
+  // msb has no native command allow-list; running `msb exec` in a terminal
+  // bypasses this, so tool rules are labelled UI-enforced (advisory).
+  const binding = loadBindings()[name];
+  if (binding) {
+    const policy = loadPolicies()[binding.policyId];
+    const check = policyToolCheck(policy, tokens, shellScript);
+    if (check.blocked) {
+      audit.append({
+        action: `exec blocked in ${name}`,
+        args: [policy?.id || binding.policyId, command.trim()],
+        ok: false,
+        exitCode: null,
+        durationMs: 0,
+      });
+      return fail(res, 403, `Blocked by policy "${policy?.id || binding.policyId}" (${policy?.tools?.mode || 'off'} tool rules): ${check.reason}. Note: this check covers commands routed through msb-ui only.`, { blockedByPolicy: policy?.id || binding.policyId });
+    }
+  }
+  const r = await run(`exec in ${name}`, execArgs, { timeoutMs: 120000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { ok: true, exitCode: r.code, stdout: r.stdout, stderr: r.stderr });
+});
+
+// GET /api/images
+route('GET', /^\/api\/images$/, async (req, res) => {
+  const r = await msb.runMsbJson(['image', 'ls'], { timeoutMs: 20000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { images: r.json ?? null, raw: r.stdout });
+});
+
+// DELETE /api/images?ref=... — remove a cached image
+route('DELETE', /^\/api\/images$/, async (req, res, m, url) => {
+  const ref = url.searchParams.get('ref');
+  if (!ref) return fail(res, 400, 'ref query parameter is required');
+  const r = await run('remove image', ['image', 'rm', ref], { timeoutMs: 60000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
+});
+
+// POST /api/pull — { ref } pull an image
+route('POST', /^\/api\/pull$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  if (!body.ref || typeof body.ref !== 'string') return fail(res, 400, 'ref is required');
+  const r = await run('pull image', ['pull', body.ref], { timeoutMs: 300000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
+});
+
+// ---------------------------------------------------------- snapshots
+
+// GET /api/snapshots — list groups
+route('GET', /^\/api\/snapshots$/, async (req, res) => {
+  const r = await msb.runMsbJson(['snap', 'list'], { timeoutMs: 20000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { snapshots: r.json ?? null, raw: r.stdout });
+});
+
+// POST /api/snapshots/restore — { snapshot, name } restore into a new sandbox
+// (registered before the GET-by-group route so "restore" is not read as a group name)
+route('POST', /^\/api\/snapshots\/restore$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  if (!body.snapshot || !validName(body.snapshot)) return fail(res, 400, 'Valid "snapshot" is required');
+  if (!body.name || !validName(body.name)) return fail(res, 400, 'Valid destination "name" is required');
+  const r = await run('restore snapshot', ['snap', 'restore', body.snapshot, '--name', body.name], {
+    timeoutMs: 300000,
+  });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
+});
+
+// POST /api/snapshots — { sandbox, group?, name? } capture a snapshot
+route('POST', /^\/api\/snapshots$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  if (!body.sandbox || !validName(body.sandbox)) return fail(res, 400, 'Valid "sandbox" is required');
+  if (body.group !== undefined && !validName(body.group)) return fail(res, 400, 'Invalid group name');
+  if (body.name !== undefined && !validName(body.name)) return fail(res, 400, 'Invalid checkpoint name');
+  const args = ['snap', 'create'];
+  if (body.group) args.push(body.group);
+  args.push('--sandbox', body.sandbox);
+  if (body.name) args.push('--name', body.name);
+  const r = await run('create snapshot', args, { timeoutMs: 300000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
+});
+
+// GET /api/snapshots/:group — list checkpoints in a group
+route('GET', /^\/api\/snapshots\/([^/]+)$/, async (req, res, m) => {
+  const group = decodeURIComponent(m[1]);
+  if (!validName(group)) return fail(res, 400, 'Invalid group name');
+  const r = await msb.runMsbJson(['snap', 'list', group], { timeoutMs: 20000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { checkpoints: r.json ?? null, raw: r.stdout });
+});
+
+// DELETE /api/snapshots/:group?checkpoint=<id>|all=1
+route('DELETE', /^\/api\/snapshots\/([^/]+)$/, async (req, res, m, url) => {
+  const group = decodeURIComponent(m[1]);
+  if (!validName(group)) return fail(res, 400, 'Invalid group name');
+  const checkpoint = url.searchParams.get('checkpoint');
+  const all = url.searchParams.get('all') === '1';
+  if (!checkpoint && !all) {
+    return fail(res, 400, 'Either "checkpoint" or "all=1" is required (bare group removal is never implied)');
+  }
+  const args = ['snap', 'remove', group];
+  if (checkpoint) args.push('--checkpoint', checkpoint);
+  if (all) args.push('--all');
+  const r = await run('remove snapshot', args, { timeoutMs: 60000 });
+  const err = cliResult(r);
+  if (err) return fail(res, err.status, err.body.message, err.body);
+  sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
+});
+
+// ------------------------------------------------------------- audit
+
+// GET /api/audit?limit=N — recent mutating operations (newest first)
+route('GET', /^\/api\/audit$/, async (req, res, m, url) => {
+  const limit = Math.min(parseInt(url.searchParams.get('limit') || '200', 10) || 200, 1000);
+  sendJson(res, 200, { entries: audit.recent(limit) });
+});
+
+// ---------------------------------------------------------------- server
+
+function serveStatic(req, res, pathname) {
+  let file = path.normalize(path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname));
+  if (!file.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403);
+    return res.end('Forbidden');
+  }
+  fs.readFile(file, (err, data) => {
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('Not found');
+    }
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
+    res.end(data);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = decodeURIComponent(url.pathname);
+
+  if (pathname.startsWith('/api/')) {
+    for (const r of routes) {
+      if (r.method !== req.method) continue;
+      const m = pathname.match(r.pattern);
+      if (m) {
+        try {
+          await r.handler(req, res, m, url);
+        } catch (e) {
+          fail(res, 500, e.message || 'Internal error');
+        }
+        return;
+      }
+    }
+    return fail(res, 404, `No API route for ${req.method} ${pathname}`);
+  }
+
+  serveStatic(req, res, pathname);
+});
+
+// Periodically clear the binary cache so a freshly-installed msb is picked up
+// even if the very first probe ran before it existed.
+setInterval(() => msb.resetCache(), 30000).unref();
+
+server.listen(PORT, HOST, () => {
+  console.log(`msb-ui listening on http://${HOST}:${PORT}`);
+  msb.probe().then((p) => {
+    if (p.installed) console.log(`msb detected: ${p.version} at ${p.binPath}`);
+    else console.log('msb CLI not found yet — UI will keep re-checking every 30s.');
+  });
+});

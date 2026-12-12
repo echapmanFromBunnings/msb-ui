@@ -1,0 +1,146 @@
+# Decisions
+
+Record of significant design decisions for this msb-ui build.
+
+## Stack: zero-dependency Node.js backend + vanilla frontend
+- **Chosen:** Node's built-in `http` module for the server, plain HTML/CSS/JS for the UI. No npm dependencies at all.
+- **Rationale:** The task recommended Express/Fastify or Vite+React "unless you have a better one". For a local single-user tool on a shared machine, a dependency-free server removes `npm install` as a failure mode, starts instantly, and has no supply-chain surface. The UI needs one table page, a drawer, and polling — vanilla JS keeps it fast and simple. Node v22 is confirmed installed.
+
+## CLI adapter (`lib/msb.js`)
+- **Discovery order:** PATH → `%USERPROFILE%\.microsandbox\bin` (official installer location) → npm global prefix (`npm prefix -g`). Matches all documented install methods.
+- **Resilience:** `msb` was not on PATH at first check; the binary appeared at `~\.microsandbox\bin\msb.exe` during the build (sibling session installing concurrently). The adapter caches the resolved path but the server clears the cache every 30s, and a spawn `ENOENT` clears it immediately, so a mid-install discovery is picked up without restart. The frontend re-probes `/api/status` every 15s and shows an explicit "msb not installed yet" banner that clears automatically.
+- **Execution:** `child_process.spawn` (not shell) with argument arrays — no shell injection surface. Per-command timeouts (20s reads, 120s lifecycle/exec, 300s pull/create). Missing binary resolves to a structured `notInstalled` result (HTTP 503, `MSB_NOT_INSTALLED`) instead of throwing.
+- **Verified reality check:** the installed CLI is `msb 0.8.5` and its actual commands are `ls`, `status` (alias `ps`), `inspect`, `metrics`, `create`, `start`, `stop`, `remove` (alias `rm`), `exec`, `image list`/`image remove`, `pull`. Read commands (`ls`, `ps`, `inspect`, `metrics`, `image ls`) support `--format json`, which the adapter prefers. `exec` has no JSON mode — its stdout/stderr/exit code are captured directly.
+
+## Parsing strategy
+- **Prefer `--format json`** on every command that supports it; the server passes JSON through to the frontend and includes `raw` stdout as a fallback.
+- **Defensive field extraction in the frontend:** beta CLI JSON keys may shift, so the UI tries multiple candidate keys (`name`/`sandboxName`/`id`, `image`/`baseImage`, `state`/`status`) and, if a row can't be parsed at all, renders the raw CLI output instead of guessing. State is normalised by substring match (`run*` → running) rather than an exact enum.
+- **Exec command input** is split on whitespace (no shell interpretation on the host; `--no-tty` keeps guest output pipe-clean).
+
+## API design
+- REST endpoints under `/api/*`: `GET /status`, `GET/POST /sandboxes`, `GET /sandboxes/:name/inspect`, `GET /sandboxes/:name/metrics`, `POST /sandboxes/:name/start|stop|remove`, `POST /exec`, `GET /api/images`, `DELETE /api/images?ref=`, `POST /pull`.
+- Sandbox names validated against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`; server binds to 127.0.0.1 only.
+- `stop` passes `--timeout 10` so a hung guest can't wedge the UI indefinitely; `remove` offers a `--force` fallback after a plain remove fails (the UI asks before forcing).
+
+## Exec without a shell
+- `msb exec` runs the given argv directly in the guest (no shell), so `&&`, pipes and globs are not interpreted — verified live: `echo a && uname` printed literally. The UI keeps this faithful behaviour (no hidden `sh -c` wrapping, which would break images without a shell) and says so in the input hint.
+
+## Integration test (real CLI, 2026-12-12)
+Verified end-to-end against the installed `msb 0.8.5`:
+- `POST /api/sandboxes` created sandbox `uitest` from the cached `ubuntu` image; it booted and ran as a real microVM.
+- `ls`, `inspect`, `metrics` returned JSON (`status:"Running"`, CPU/mem/disk/net stats) — matches the frontend's defensive field mapping.
+- `exec` ran and captured stdout with exit code.
+- `stop` → `start` lifecycle worked (0.8s start); `remove` correctly refused a running sandbox, `remove` with `force` removed it. Sandbox cleaned up afterwards.
+
+## Hardening pass — CLI evaluation caveats (2026-12-13)
+Checked each caveat from the install/evaluation session against this implementation:
+
+1. **`rm` on running sandboxes** — the eval report says "`rm` has no force flag", but the installed `msb 0.8.5` help documents `rm -f/--force` ("Stop the sandbox if running, then remove it") and it was verified working live. Kept the CLI-level stop-then-remove, and improved the UI: for a running sandbox the Remove button now goes straight to a "Stop it and remove?" confirm and sends `force: true`, instead of the old fail-then-ask-again flow.
+2. **"Not authorized" on missing images** — fixed: the server now detects Docker Hub 401 errors (`Not authorized` + `docker.io`) and appends a "usually image not found, not a credentials problem" hint. Verified live with a pull of a nonexistent image.
+3. **Base `ubuntu` has no python3** — no UI example suggested Python; the exec placeholder uses `echo`/`uname`. Python users should create a sandbox from the `python` image (noted in the pull-error hint examples).
+4. **`metrics` is point-in-time** — already handled: the drawer polls `/metrics` every 5s and stamps the update time.
+5. **Reflink unavailable → full sparse copies** — no UI action (no per-byte progress shown; create just shows a "pulling/creating" message with a generous 300s timeout).
+6. **Snapshot removal needs `--checkpoint`** — not applicable: this UI does not expose snapshot management.
+
+## Iteration 2 — dev/analyst/cyber tooling + dashboard polish (2026-12-13)
+
+User direction: "make it look like a polished local dev tool solution. Provide tools a dev and analyst would want. Cyber also etc." + "dashboards etc also."
+
+### Visual system
+- **Design tokens** in `styles.css` (CSS custom properties for surfaces, borders, accents, type scale, spacing) — VS Code/Linear-style dark theme, status pills, loading/empty/error states, transitions, responsive layout. No frameworks.
+- **Views:** Dashboard (landing), Sandboxes, Images, Snapshots, Security — hash-free internal router, single `#main` container.
+- **Dashboard as ops overview:** aggregate stat cards (sandboxes by state, images, snapshots, registry count), live activity feed, recent audit entries, quick actions (pull/create). It is the first thing you see at `http://127.0.0.1:4173`.
+
+### Developer tools
+- **Exec console** (drawer tab): persistent output pane with `$ command` echo, stdout, `— exit N in Tms` trailer, up/down-arrow history (localStorage, 50 entries), per-sandbox target. Kept faithful to `msb exec`: no hidden shell. Exception: the server detects `sh -c`/`bash -c` typed by the user and joins the rest of the line into a single argv element so `sh -c "pipeline && works"` runs; one layer of the user's outer quotes is stripped (double-stripping would make them literal).
+- **Live logs tab:** `msb <name> logs` polled (2.5s) with autoscroll that pauses when the user scrolls up; connection-state indicator (live/paused/stalled).
+- **Snapshot management:** group list (`msb snap list --format json` → `[{count, head, name}]`), create (`snap create` from a running sandbox), expandable checkpoint rows (`snap list <group>`), restore (`snap restore`), remove. Removing a group requires `snap remove <group> --all` or per-checkpoint `--checkpoint <id>` — the UI uses `--all` behind a confirm and `--checkpoint` per row.
+
+### Analyst tools
+- **Metrics history:** the existing 5s `/metrics` poll feeds a rolling client-side buffer (120 samples) per open sandbox; `charts.js` renders DPR-aware canvas sparklines/area charts (CPU, memory, net I/O, disk) with ResizeObserver redraws. No chart libraries.
+- **Lifecycle event feed:** the 3s sandbox poll diffs previous vs current state and records transitions (created/started/stopped/crashed/removed) client-side (localStorage, 300 cap); shown on the dashboard.
+
+### Cyber tools
+- **Security tab per sandbox:** derived from `msb inspect` — mounts, network mode, resource limits; findings list flags things like host-path mounts and non-default-deny egress prominently.
+- **Operation audit log (server-side):** `lib/audit.js` appends one JSON line per mutating CLI call to `data/audit.jsonl` (timestamp, action, args, exit code, duration). Append-only, never rewritten. Args are redacted (`redactArgs`) for secret-looking flags (`--password`, tokens, etc.). Viewable in the Security view (newest first, 100 rows).
+- **Security posture note:** Security view opens with what the microVM/WHP isolation model protects and an explicit list of what this UI does *not* do (no auth on the API, policy fixed at create, no protection against sandboxes created outside the UI).
+
+### Bugs found and fixed during end-to-end browser verification
+- `h('p', {}, {html})` passed a plain object as a DOM child → `appendChild` TypeError killed the Security view render; moved `html` into props.
+- A stray duplicate `function renderSnapshots()` stub shadowed the real view renderer (later declaration wins) → Snapshots view rendered empty; removed the stub.
+
+## Iteration 2b — live views, URL allow-lists, credentials (2026-12-13)
+
+User direction: "live sandbox views. Allow list urls etc. Credential management at the host."
+
+### URL allow-lists: native enforcement, not faked
+- **Found by live testing that msb 0.8.5 supports egress policy natively at create time:** `--no-net`, `--net-default deny`, `--net-rule allow@<domain>` (incl. `allow@dns` and wildcards), `--net-strict` (default on).
+- **Verified live:** a sandbox with `allow@api.github.com` got real HTTPS responses; a denied domain returned HTTP 403 `{"code":"network_policy_denied"}` from the guest stack. Raw-IP egress: TCP connect succeeds but no data flows — the filter works at request level (DNS mapping + TLS SNI classification), so IP-literal access is effectively blocked for HTTP-style protocols but the boundary is SNI/DNS-based, not IP-packet-based.
+- **Key caveat surfaced in the UI:** network config is **fixed at sandbox creation** — there is no `msb` command to change it afterwards. So the UI's allow-list panel stores *intent* per sandbox name (policy library) and the create form applies it; recreating a sandbox applies/changes policy. The UI says this explicitly rather than pretending edits take effect live.
+- **Decision:** since enforcement is genuinely native microVM networking, no host-side firewall/proxy layer was added — a host-side enforcement layer here would be advisory at best and misleading.
+
+### Host credential management
+- **Choice:** delegate to the OS credential store via `msb registry login <host> -u <user> --password-stdin` (Windows Credential Manager). Rejected a local encrypted file/DPAPI of our own: the CLI's own pull path reads that store, so credentials managed this way are actually usable by `msb pull`, and we never hold a plaintext secret on disk ourselves.
+- **Flow:** Security view form posts registry/username/password to the server; the password is passed **only over stdin** (never argv, never logged), then the server stores nothing — `msb registry list` (text table, parsed defensively) drives the UI's "configured registries" list; logout via `msb registry logout`.
+- **Redaction:** audit log redacts values of secret-looking flags; passwords never appear in UI output after submit.
+
+### Fork & live-resource nuance
+- `msb fork <src> <new>` requires a **live (running)** source runtime and refuses when the source has host-backed resources (gateway/network policy) unless `--dangerously-inherit-resources` is passed. The UI's fork form surfaces this as an explicit opt-in checkbox with a warning rather than passing it silently. Verified live (fork of a running sandbox → child booted Running).
+
+### Windows CLI bugs encountered (workarounds documented in UI behaviour)
+- `msb snap remove` fails on non-empty groups with `os error 145 (directory not empty)` / `os error 5 (access denied)` — a CLI/OS bug, not our usage. The UI surfaces the CLI error verbatim; the workaround is removing checkpoints individually or deleting the group directory, after which `snap list` recovers cleanly.
+- Sandboxes auto-stop quickly on this host (idle timeout ~60s), so snapshot/fork flows state clearly that the source must be running.
+
+### Live-verification status (all against msb 0.8.5)
+- Full lifecycle through the new features: create → exec (`echo`, `sh -c` pipelines) → logs tail → fork (with inherit flag) → snapshot create/restore → force-remove — all passed.
+- Egress enforcement proven live (allow → data; deny → 403; strict default).
+- Browser-level pass over all five views, the drawer's four tabs, and the security panels; two render bugs found and fixed (see above).
+- All test sandboxes, policies and snapshot groups created during verification were removed afterwards.
+
+## Run instructions
+```powershell
+cd D:\github\msb-ui
+npm start   # or: node server.js
+# open http://127.0.0.1:4173
+```
+Override port with `$env:PORT = 5000`.
+## Guides page (advice runbook)
+- **In-app Guides nav page** instead of external docs: zero fetches, fully offline, anchored sections with a pill TOC (credentials in sandboxes, network egress, lifecycle hygiene, security posture). Consistent with theme via existing CSS tokens; new `.guide-*` / `.callout` styles.
+- Content emphasises the honesty principle: registry creds are host-side and pull-time-only; egress policy is native but create-time-only; audit log is UI-scoped and not tamper-proof.
+
+## README + GitHub Pages landing page
+- **README.md**: product-style readme with hero tagline, feature tour, quick start, mermaid architecture diagram, security notes, caveats, and Pages publishing steps.
+- **docs/index.html**: fully self-contained static landing page (inline CSS/JS, no external requests, system font stack with fallbacks). Visual language mirrors the app: same colour tokens, hexagon brand mark (gradient variant on the page), terminal mockups, and a pure-CSS app mockup for the hero visual (avoids screenshot dependency).
+- D:\github\msb-ui is **not a git repo**, so publishing was intentionally not attempted — README documents exact steps (init, push, enable Pages on `/docs`) for the user to run.
+
+## Logo / brand mark
+- Concept: a **hexagon (hypervisor cell) with a rounded-square core (isolated guest)** — evokes microVM isolation, reads well at 16px and large sizes. Pure inline SVG, `currentColor` in-app so it themes automatically; gradient variant used on the marketing page. Applied in nav brand and favicon (data-URI SVG).
+
+## Policies system (enterprise rule sets)
+- **What**: Named, reusable policy objects (egress allow/deny lists, tool/command allow-lists, CPU/memory limits) stored in `data/policies.json`; per-sandbox bindings in `data/sandbox-policies.json`. Every create/update/delete/apply is audit-logged.
+- **Honest enforcement, per rule**: egress + limits map to real msb 0.8.5 create-time flags (`--net-default deny`, `--net-rule allow@domain`, `--cpus`, `--memory`) and are enforced natively by the microVM — labelled **native**. Tool/command allow-lists have no msb equivalent, so they are enforced at the UI's exec gateway only (labelled **UI-enforced**); the UI says so explicitly on the Policies view, drawer, and Security panel — direct `msb exec` in a terminal bypasses them. No fake enforcement anywhere.
+- **Create-time binding**: policies apply at sandbox creation (name required so bindings can be recorded per sandbox). Editing a bound policy does not mutate a live sandbox; instead the drawer's Policy panel shows drift findings (`vCPUs: effective X vs policy Y — requires recreate`) computed by comparing the policy against `msb inspect` `config.resources` and network config. This surfaced two real bugs during testing: quote-stripping in the shell-script extraction for tool checks, and drift reading `config.cpus` instead of `config.resources.cpus`.
+- **Tool gateway**: `policyToolCheck` splits `sh -c`/`bash -c` scripts on `;`, `&&`, `||`, `|` and newlines, skips env-assignments and flags, matches basenames (case-insensitive) against the list. Blocked calls return 403 and are audited as `exec blocked in <name>`.
+- **UI**: dedicated Policies view (policy cards with enforce pills, bindings table), policy selector in the New sandbox form (dims ad-hoc network/limit fields when a policy is chosen), Policy panel in the sandbox drawer (bound policy summary + drift), Enterprise policies panel in the Security view. Policies poll every 15s.
+- **Live-verified against msb 0.8.5**: created policy, created sandbox with policy (native deny-default + allow rule confirmed in `msb inspect`), allowed `sh -c "echo …"`, blocked `cat` and `cat` inside a pipeline (403), updated policy to detect drift, verified bindings/audit entries, removed sandbox (binding auto-cleared) and deleted the policy.
+
+## Help section, guided onboarding & FAQ
+- **Nav restructure**: Guides moved out of the top-level nav into a **Help** section (divider + label in the sidebar) grouping **Get started**, **Guides**, and **FAQ**. Nav sub-items are indented and visually de-emphasised.
+- **Get started (first-run home)**: six-step walkthrough (detect CLI → pull image → create sandbox → exec/logs → policy → metrics) where each step's status is derived from live polled state (`state.cli`, images, sandboxes, policies), with jump buttons into the relevant views. Shows a "You're up and running" callout once CLI + images + a sandbox all exist. Re-renders on an 8s timer while the view is active.
+- **Tour**: dependency-free callout tour (spotlight ring via box-shadow + positioned callout, Back/Next/Skip, "n of m" progress). Auto-starts ~900ms after boot on a fresh browser (no `msbui.tourSeen` in localStorage) and never nags repeat users; replayable from Get started. Steps whose target element is missing are skipped, so it degrades gracefully (e.g. with no sandboxes).
+- **FAQ**: 11 curated questions in a native `<details>` accordion, answers kept consistent with the Guides and DECISIONS.md content (microVM vs container, credentials in Credential Manager, create-time-only egress, UI-enforced vs native tool rules, idle-stop, snapshot `--checkpoint` workaround, Docker Hub 401 quirk, no telemetry, audit-log scope, how to run).
+- **Verified in-browser**: fresh profile → tour appears on first run; Back/Next/Skip work; completion persists (`msbui.tourSeen`); reload → tour does not reappear; Get Started shows live ✓ checks; FAQ accordion expands with inline-code styling; Guides still renders (4 sections) under the new Help nav.
+
+## Fix: no metrics on the sandbox run overview (user-reported)
+- **Symptom**: drawer Overview tab for a running sandbox showed no CPU/memory/disk/net — the backend was healthy (`/api/metrics` returned full JSON); the Overview tab simply never rendered a live-metrics section (config/security/policy only).
+- **Fix**: added a **Live now** panel to the Overview tab (`renderOverviewLive`): six tiles — CPU %, Memory used/limit, Net ↓/↑ and Disk read/write rates (computed from the cumulative counters in the rolling client-side buffer), plus uptime and state. Wired into `pollMetrics` so it refreshes every 5s while the tab is open (previously the poll only re-rendered the Metrics tab). Rates show "—" until two samples exist.
+- **Verified live** against running sandbox `msb-c189630d`: tiles update with real samples (59 MB / 512 MB memory, rates computed), Metrics tab charts still render, dashboard aggregate stats/charts unaffected.
+
+## Cross-platform credential store (macOS support)
+- **Ask**: user asked whether registry credentials work on macOS. microsandbox supports Apple Silicon Macs (Hypervisor.framework, no feature toggle); our credential layer previously assumed Windows-only text and had no OS abstraction.
+- **Design**: new `lib/creds.js` abstraction over the host credential store. The primary store is always the OS keyring reached via the msb CLI (`msb registry login --password-stdin`), which per the msb docs writes to Windows Credential Manager / macOS Keychain / Linux Secret Service (`auth.store: "keyring"`, metadata only in ~/.microsandbox/config.json). That flow is already cross-platform and unchanged.
+- **macOS addition**: msb-ui keeps a UI-managed reference copy in the Keychain under service prefix `msb-ui ` (per-registry), via the `security` CLI (`add-generic-password -U` / `find-generic-password` / `delete-generic-password`). This handles msb storing its own secret separately from ours. The copy is best-effort: a failed Keychain write never fails the login (msb's keyring entry is authoritative), and a failure is audit-logged without the secret.
+- **Secret hygiene**: the password reaches `security` over stdin only (never argv, never audit args); read-back is existence/username only — secret bytes are never returned to any caller or UI surface. `GET /api/registries` reports `backend: {os, store, uiManaged}` and (macOS) `uiEntry` metadata; the Security view shows the platform store name live from the API.
+- **UNTESTED on macOS**: dev host is Windows. The `security` CLI invocations are defensive (best-effort, non-fatal, exit-code checked, `-w`-from-stdin assumed). Flagged in Guides/FAQ as "implemented defensively, not yet tested on real hardware".
+- **Verified on Windows (unchanged behavior)**: `GET /api/registries` returns `backend.store = "Windows Credential Manager"`, `uiManaged: false`; login probe via API round-tripped through `msb registry login` (CLI stores optimistically) and logout removed it — registry list back to empty afterwards.
+- **Docs**: Guides §1 and FAQ updated (OS keyring wording, macOS Keychain, `msb-ui` service, new FAQ "Does msb-ui work on macOS?" covering the Apple Silicon requirement).

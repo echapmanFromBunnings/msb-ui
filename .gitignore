@@ -1,0 +1,9 @@
+# runtime state (audit log, policy stores, net policies) — keep folder, ignore contents
+data/*
+!data/.gitkeep
+
+node_modules/
+npm-debug.log*
+*.log
+.DS_Store
+Thumbs.db

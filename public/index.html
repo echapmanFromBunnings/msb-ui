@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>msb-ui — microsandbox console</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1117'/%3E%3Cpath d='M16 5.4 25.6 11v10L16 26.6 6.4 21V11z' fill='%236e8efb' fill-opacity='0.14' stroke='%238da2fb' stroke-width='2.2' stroke-linejoin='round'/%3E%3Crect x='12.4' y='12.4' width='7.2' height='7.2' rx='2' fill='%238da2fb'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-name">
+          <svg class="brand-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+            <path d="M16 2.6 27.4 9.3v13.4L16 29.4 4.6 22.7V9.3z" fill="currentColor" fill-opacity="0.10" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round"/>
+            <rect x="11.6" y="11.6" width="8.8" height="8.8" rx="2.4" fill="currentColor"/>
+          </svg>
+          msb-ui
+        </div>
+        <div class="brand-sub">microsandbox console</div>
+      </div>
+      <nav class="nav" id="nav"></nav>
+      <div class="sidebar-footer">
+        <div class="cli-status" id="cli-status">
+          <span class="dot" id="cli-dot"></span>
+          <span id="cli-text">checking for msb…</span>
+        </div>
+      </div>
+    </aside>
+    <main class="main" id="main"></main>
+    <aside class="drawer hidden" id="drawer"></aside>
+    <div class="slideover hidden" id="slideover"></div>
+    <div id="toasts"></div>
+  </div>
+  <script src="charts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

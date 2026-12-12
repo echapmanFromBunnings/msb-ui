@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>msb-ui — a local ops console for microsandbox</title>
+<meta name="description" content="msb-ui: a zero-dependency local web console for microsandbox — live metrics, exec console, log tails, snapshots, audit log, and honest security tooling for your microVM sandboxes.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1117'/%3E%3Cpath d='M16 5.4 25.6 11v10L16 26.6 6.4 21V11z' fill='%236e8efb' fill-opacity='0.14' stroke='%238da2fb' stroke-width='2.2' stroke-linejoin='round'/%3E%3Crect x='12.4' y='12.4' width='7.2' height='7.2' rx='2' fill='%238da2fb'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg-0: #0d1117; --bg-1: #12171e; --bg-2: #171d26; --bg-3: #1d242f;
+    --border: #2b3440; --border-strong: #3a4552;
+    --text: #e6edf3; --text-muted: #8b949e; --text-faint: #59636e;
+    --accent: #6e8efb; --accent-strong: #8da2fb; --accent-bg: rgba(110,142,251,.12);
+    --green: #3fb950; --yellow: #d29922; --red: #f85149; --cyan: #39c5cf; --purple: #bc8cff;
+    --font-ui: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", Consolas, "SF Mono", monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body { background: var(--bg-0); color: var(--text); font-family: var(--font-ui); font-size: 15px; line-height: 1.6; }
+  a { color: var(--accent-strong); text-decoration: none; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+  /* nav */
+  nav.top { position: sticky; top: 0; z-index: 10; background: rgba(13,17,23,.85); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+  nav.top .wrap { display: flex; align-items: center; gap: 24px; height: 56px; }
+  .nav-brand { display: flex; align-items: center; gap: 9px; font-weight: 650; font-size: 15px; color: var(--text); }
+  nav.top .links { margin-left: auto; display: flex; gap: 20px; font-size: 13.5px; }
+  nav.top .links a { color: var(--text-muted); }
+  nav.top .links a:hover { color: var(--text); }
+
+  /* hero */
+  .hero { padding: 88px 0 64px; text-align: center; position: relative; overflow: hidden; }
+  .hero::before { content: ""; position: absolute; inset: -200px 0 0; background:
+    radial-gradient(600px 300px at 50% 0%, rgba(110,142,251,.14), transparent 70%); pointer-events: none; }
+  .hero-mark { filter: drop-shadow(0 0 24px rgba(141,162,251,.45)); margin-bottom: 22px; }
+  .hero h1 { font-size: 44px; line-height: 1.15; font-weight: 700; letter-spacing: -.5px; }
+  .hero h1 .thin { color: var(--text-muted); font-weight: 400; }
+  .hero p.tag { color: var(--text-muted); font-size: 17px; max-width: 640px; margin: 18px auto 0; }
+  .hero .cta { margin-top: 30px; display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 20px; border-radius: 8px; font-size: 14px; font-weight: 600; border: 1px solid var(--border-strong); color: var(--text); background: var(--bg-2); transition: .15s; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); background: var(--accent-bg); }
+  .btn.primary { background: linear-gradient(135deg, var(--accent), #5b76e8); border-color: transparent; color: #fff; }
+  .btn.primary:hover { filter: brightness(1.1); }
+  .badges { margin-top: 22px; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; font-size: 12px; }
+  .badge { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-muted); background: var(--bg-1); }
+  .badge b { color: var(--text); font-weight: 600; }
+
+  /* quickstart */
+  .quickstart { margin: 40px auto 0; max-width: 620px; text-align: left; }
+  .term { background: #0a0e14; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; box-shadow: 0 16px 48px rgba(0,0,0,.45); }
+  .term-bar { display: flex; align-items: center; gap: 6px; padding: 9px 14px; border-bottom: 1px solid var(--border); background: var(--bg-1); }
+  .term-bar .d { width: 11px; height: 11px; border-radius: 50%; }
+  .term-bar span.t { margin-left: 8px; font-size: 11.5px; color: var(--text-faint); font-family: var(--font-mono); }
+  .term pre { padding: 16px 18px; font-family: var(--font-mono); font-size: 13px; line-height: 1.8; white-space: pre-wrap; }
+  .term .p { color: var(--accent-strong); }
+  .term .c { color: var(--text-faint); }
+  .term .ok { color: var(--green); }
+
+  /* app mockup */
+  .mock { margin: 72px auto 0; max-width: 980px; border: 1px solid var(--border-strong); border-radius: 14px; overflow: hidden; box-shadow: 0 32px 80px rgba(0,0,0,.55); background: var(--bg-0); text-align: left; }
+  .mock-body { display: flex; min-height: 460px; }
+  .mock-side { width: 190px; background: var(--bg-1); border-right: 1px solid var(--border); padding: 14px 10px; flex: none; }
+  .mock-side .mb { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 650; padding: 4px 8px 12px; }
+  .mock-nav div { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-muted); padding: 6px 8px; border-radius: 6px; margin-bottom: 2px; }
+  .mock-nav div.act { background: var(--accent-bg); color: var(--accent-strong); }
+  .mock-main { flex: 1; padding: 18px; }
+  .mock-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
+  .mstat { background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .mstat .l { font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--text-faint); }
+  .mstat .v { font-size: 22px; font-weight: 700; margin-top: 2px; }
+  .mock-table { background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .mock-table .row { display: grid; grid-template-columns: 1.4fr 1fr .8fr .9fr 1fr; gap: 8px; padding: 10px 14px; font-size: 12.5px; align-items: center; border-bottom: 1px solid var(--border); }
+  .mock-table .row.hd { color: var(--text-faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; background: var(--bg-2); }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; font-size: 11px; border: 1px solid; }
+  .pill.run { color: var(--green); border-color: rgba(63,185,80,.4); background: rgba(63,185,80,.1); }
+  .pill.stop { color: var(--text-muted); border-color: var(--border-strong); background: var(--bg-2); }
+  .pill.crash { color: var(--red); border-color: rgba(248,81,73,.4); background: rgba(248,81,73,.1); }
+  .mono { font-family: var(--font-mono); font-size: 12px; }
+  .spark { display: block; }
+
+  /* sections */
+  section { padding: 76px 0 8px; }
+  .sec-label { font-size: 12px; text-transform: uppercase; letter-spacing: 1.4px; color: var(--accent-strong); font-weight: 700; margin-bottom: 10px; }
+  h2.sec { font-size: 30px; letter-spacing: -.3px; margin-bottom: 12px; }
+  p.sec-sub { color: var(--text-muted); max-width: 640px; margin-bottom: 34px; }
+
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .card { background: var(--bg-1); border: 1px solid var(--border); border-radius: 12px; padding: 20px; transition: .15s; }
+  .card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+  .card .ic { width: 34px; height: 34px; border-radius: 8px; background: var(--accent-bg); display: flex; align-items: center; justify-content: center; margin-bottom: 12px; color: var(--accent-strong); }
+  .card h3 { font-size: 15px; margin-bottom: 6px; }
+  .card p { font-size: 13px; color: var(--text-muted); }
+  .card p b { color: var(--text); font-weight: 600; }
+
+  .sec-cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .sec-card { border-radius: 12px; padding: 22px; border: 1px solid; }
+  .sec-card.iso { border-color: rgba(63,185,80,.35); background: linear-gradient(180deg, rgba(63,185,80,.07), transparent); }
+  .sec-card.net { border-color: rgba(110,142,251,.35); background: linear-gradient(180deg, rgba(110,142,251,.07), transparent); }
+  .sec-card.cred { border-color: rgba(188,140,255,.35); background: linear-gradient(180deg, rgba(188,140,255,.07), transparent); }
+  .sec-card h3 { font-size: 15px; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+  .sec-card p { font-size: 13px; color: var(--text-muted); margin-bottom: 8px; }
+  .sec-card p b { color: var(--text); }
+  .sec-card code, .honesty .mono { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-3); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+
+  .honesty { margin-top: 20px; border: 1px solid var(--border); border-left: 3px solid var(--yellow); background: var(--bg-1); border-radius: 8px; padding: 16px 20px; font-size: 13.5px; color: var(--text-muted); }
+  .honesty b { color: var(--text); }
+
+  footer { margin-top: 90px; border-top: 1px solid var(--border); padding: 34px 0 44px; color: var(--text-faint); font-size: 13px; }
+  footer .wrap { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
+  footer a { color: var(--text-muted); }
+  footer a:hover { color: var(--text); }
+  footer .sp { flex: 1; }
+
+  @media (max-width: 860px) {
+    .hero h1 { font-size: 32px; }
+    .grid, .sec-cols { grid-template-columns: 1fr; }
+    .mock-stats { grid-template-columns: repeat(2, 1fr); }
+    .mock-side { display: none; }
+    .mock-table .row { grid-template-columns: 1.4fr 1fr .8fr; }
+    .mock-table .row > :nth-child(4), .mock-table .row > :nth-child(5) { display: none; }
+    nav.top .links { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<nav class="top">
+  <div class="wrap">
+    <span class="nav-brand">
+      <svg viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+        <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#8da2fb"/><stop offset="1" stop-color="#bc8cff"/>
+        </linearGradient></defs>
+        <path d="M16 2.6 27.4 9.3v13.4L16 29.4 4.6 22.7V9.3z" fill="url(#lg)" fill-opacity="0.12" stroke="url(#lg)" stroke-width="2.3" stroke-linejoin="round"/>
+        <rect x="11.6" y="11.6" width="8.8" height="8.8" rx="2.4" fill="url(#lg)"/>
+      </svg>
+      msb-ui
+    </span>
+    <span class="links">
+      <a href="#features">Features</a>
+      <a href="#security">Security</a>
+      <a href="#quickstart">Quick start</a>
+      <a href="https://github.com/superradcompany/microsandbox">microsandbox ↗</a>
+    </span>
+  </div>
+</nav>
+
+<header class="hero" id="quickstart">
+  <div class="wrap">
+    <svg class="hero-mark" viewBox="0 0 32 32" width="72" height="72" aria-hidden="true">
+      <defs><linearGradient id="lg2" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#8da2fb"/><stop offset="1" stop-color="#bc8cff"/>
+      </linearGradient></defs>
+      <path d="M16 2.6 27.4 9.3v13.4L16 29.4 4.6 22.7V9.3z" fill="url(#lg2)" fill-opacity="0.12" stroke="url(#lg2)" stroke-width="2.1" stroke-linejoin="round"/>
+      <rect x="11.6" y="11.6" width="8.8" height="8.8" rx="2.4" fill="url(#lg2)"/>
+    </svg>
+    <h1>Your microVM sandboxes,<br><span class="thin">one honest console.</span></h1>
+    <p class="tag">msb-ui is a zero-dependency local web console for
+      <a href="https://github.com/superradcompany/microsandbox">microsandbox</a> — live metrics,
+      an exec console, log tails, snapshots, and an append-only audit log for the
+      <span class="mono">msb</span> CLI. Runs on your machine, bound to localhost.</p>
+    <div class="cta">
+      <a class="btn primary" href="#start">Get started</a>
+      <a class="btn" href="#features">See what it does</a>
+    </div>
+    <div class="badges">
+      <span class="badge">verified against <b>msb 0.8.5</b></span>
+      <span class="badge"><b>0</b> npm dependencies</span>
+      <span class="badge"><b>1</b> command to run</span>
+      <span class="badge">localhost-only <b>127.0.0.1</b></span>
+    </div>
+
+    <div class="quickstart">
+      <div class="term">
+        <div class="term-bar">
+          <span class="d" style="background:#f85149"></span>
+          <span class="d" style="background:#d29922"></span>
+          <span class="d" style="background:#3fb950"></span>
+          <span class="t">powershell</span>
+        </div>
+        <pre><span class="p">PS&gt;</span> cd msb-ui
+<span class="p">PS&gt;</span> npm start
+<span class="ok">✓ msb-ui listening on http://127.0.0.1:4173</span>
+<span class="ok">✓ msb detected: 0.8.5</span>
+<span class="c"># no npm install. no build. just node.</span></pre>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="mock" aria-hidden="true">
+    <div class="mock-body">
+      <div class="mock-side">
+        <div class="mb">
+          <svg viewBox="0 0 32 32" width="18" height="18"><path d="M16 2.6 27.4 9.3v13.4L16 29.4 4.6 22.7V9.3z" fill="none" stroke="#8da2fb" stroke-width="2.4" stroke-linejoin="round"/><rect x="11.6" y="11.6" width="8.8" height="8.8" rx="2.4" fill="#8da2fb"/></svg>
+          msb-ui
+        </div>
+        <div class="mock-nav">
+          <div class="act">▦ Dashboard</div>
+          <div>⬡ Sandboxes</div>
+          <div>▤ Images</div>
+          <div>◉ Snapshots</div>
+          <div>⛨ Security</div>
+          <div>▤ Guides</div>
+        </div>
+      </div>
+      <div class="mock-main">
+        <div class="mock-stats">
+          <div class="mstat"><div class="l">Running</div><div class="v" style="color:var(--green)">3</div></div>
+          <div class="mstat"><div class="l">Stopped</div><div class="v">2</div></div>
+          <div class="mstat"><div class="l">Images</div><div class="v">4</div></div>
+          <div class="mstat"><div class="l">Snapshots</div><div class="v">1</div></div>
+        </div>
+        <div class="mock-table">
+          <div class="row hd"><span>Name</span><span>Image</span><span>State</span><span>CPU</span><span>Memory</span></div>
+          <div class="row"><span class="mono">api-worker</span><span class="mono" style="color:var(--text-muted)">python:3.12</span><span><span class="pill run">● Running</span></span>
+            <span><svg class="spark" width="90" height="22"><polyline points="0,16 10,14 20,15 30,10 40,12 50,7 60,9 70,5 80,7 90,4" fill="none" stroke="#3fb950" stroke-width="1.6"/></svg></span>
+            <span class="mono" style="color:var(--text-muted)">212 MB</span></div>
+          <div class="row"><span class="mono">notebook</span><span class="mono" style="color:var(--text-muted)">ubuntu:26.04</span><span><span class="pill run">● Running</span></span>
+            <span><svg class="spark" width="90" height="22"><polyline points="0,18 10,17 20,18 30,14 40,16 50,12 60,13 70,10 80,11 90,9" fill="none" stroke="#39c5cf" stroke-width="1.6"/></svg></span>
+            <span class="mono" style="color:var(--text-muted)">84 MB</span></div>
+          <div class="row"><span class="mono">scratch</span><span class="mono" style="color:var(--text-muted)">alpine:3.20</span><span><span class="pill stop">○ Stopped</span></span>
+            <span class="mono" style="color:var(--text-faint)">—</span><span class="mono" style="color:var(--text-faint)">—</span></div>
+          <div class="row" style="border-bottom:none"><span class="mono">etl-run</span><span class="mono" style="color:var(--text-muted)">python:3.12</span><span><span class="pill crash">● Crashed</span></span>
+            <span class="mono" style="color:var(--text-faint)">—</span><span class="mono" style="color:var(--text-faint)">—</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<section id="features">
+  <div class="wrap">
+    <div class="sec-label">Features</div>
+    <h2 class="sec">Built for people who actually run sandboxes</h2>
+    <p class="sec-sub">Everything below is wired to the real <span class="mono">msb</span> CLI and
+      verified live — no mock data, no placeholders.</p>
+    <div class="grid">
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1"/><rect x="9" y="9" width="5.5" height="5.5" rx="1"/></svg></div>
+        <h3>Ops dashboard</h3>
+        <p>State counts, image and snapshot tallies, a lifecycle event feed and recent audit entries — the landing view is an overview, not a stats row bolted on.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 12.5 5 8l3 3 3-5 3.5 6.5"/><rect x="1.5" y="1.5" width="13" height="13" rx="2"/></svg></div>
+        <h3>Live metrics, real charts</h3>
+        <p><span class="mono">msb metrics</span> is point-in-time — msb-ui polls it into rolling buffers and draws CPU, memory, net and disk trends with hand-rolled canvas charts. <b>No chart libraries.</b></p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="m4.5 6.5 2 2-2 2M8 10.5h3.5"/></svg></div>
+        <h3>Faithful exec console</h3>
+        <p>Commands run through <span class="mono">msb exec</span> exactly — no hidden shell. Command history with ↑/↓, stdout/stderr/exit codes, and a live re-run mode.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2"/></svg></div>
+        <h3>Snapshots &amp; forks</h3>
+        <p>Capture checkpoint groups before risky experiments, restore, fork a running sandbox copy-on-write — with an explicit opt-in for the CLI's inherit-resources flag.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4h11M6.5 2h3M4 4l.7 9.5a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L12 4"/></svg></div>
+        <h3>Log tails that behave</h3>
+        <p>Polled guest output with autoscroll that <b>pauses when you scroll up</b>, a connection-state indicator, and per-sandbox targeting.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5 13.5 4v4c0 3.5-2.3 5.6-5.5 6.5C4.8 13.6 2.5 11.5 2.5 8V4z"/><path d="m5.8 8 1.6 1.6 3-3.2"/></svg></div>
+        <h3>In-app guides</h3>
+        <p>A built-in runbook: credentials in sandboxes, egress policy, lifecycle hygiene and the security posture — no wiki-hopping required.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="security">
+  <div class="wrap">
+    <div class="sec-label">Security</div>
+    <h2 class="sec">Strong isolation, and honest labels for everything else</h2>
+    <p class="sec-sub">msb-ui never claims credit for what it doesn't enforce. Every
+      control is labelled with where it's actually enforced.</p>
+    <div class="sec-cols">
+      <div class="sec-card iso">
+        <h3>🛡 Hardware isolation</h3>
+        <p>Each sandbox is a <b>microVM with its own kernel</b> on Windows Hypervisor Platform. Escaping one means breaking the hypervisor — a much higher bar than containers.</p>
+        <p>This comes from microsandbox itself. msb-ui adds visibility, not a perimeter.</p>
+      </div>
+      <div class="sec-card net">
+        <h3>🌐 Native egress policy</h3>
+        <p>Allow-lists map to msb's real create-time flags — <code>--net-default deny</code>, <code>--net-rule allow@domain</code>, <code>--net-strict</code>.</p>
+        <p>Verified live: allowed domains return real responses; denied ones get <code>403 network_policy_denied</code>.</p>
+      </div>
+      <div class="sec-card cred">
+        <h3>🔑 Host-side credentials</h3>
+        <p>Registry logins go through <code>msb registry login --password-stdin</code> into <b>Windows Credential Manager</b>.</p>
+        <p>Passwords never touch argv, logs, the audit stream, or the guest. Used at pull time only.</p>
+      </div>
+    </div>
+    <div class="honesty">
+      <b>The audit log</b> records every mutating CLI call made through the UI — with
+      secret-looking arguments redacted. It doesn't cover <span class="mono">msb</span>
+      run directly in a terminal, and it isn't tamper-proof: it lives on the same host
+      as everything else. Policy is fixed at sandbox creation — the UI says
+      <i>"requires recreate"</i> instead of pretending live edits work.
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="wrap">
+    <div class="sec-label">Quick start</div>
+    <h2 class="sec">One command. Nothing to install.</h2>
+    <p class="sec-sub">Requires Windows, the <a href="https://github.com/superradcompany/microsandbox">microsandbox CLI</a>, and Node.js ≥ 18.
+      The server uses only Node built-ins — there is no <span class="mono">npm install</span> step, by design.</p>
+    <div class="term" style="max-width:620px">
+      <div class="term-bar">
+        <span class="d" style="background:#f85149"></span>
+        <span class="d" style="background:#d29922"></span>
+        <span class="d" style="background:#3fb950"></span>
+        <span class="t">powershell</span>
+      </div>
+      <pre><span class="p">PS&gt;</span> cd msb-ui
+<span class="p">PS&gt;</span> npm start
+<span class="ok">✓ msb-ui listening on http://127.0.0.1:4173</span></pre>
+    </div>
+    <div style="margin-top:26px; display:flex; gap:12px; flex-wrap:wrap">
+      <a class="btn" href="https://github.com/superradcompany/microsandbox">microsandbox on GitHub ↗</a>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>msb-ui — a local console for microsandbox.</span>
+    <span class="sp"></span>
+    <a href="#features">Features</a>
+    <a href="#security">Security</a>
+    <a href="#quickstart">Quick start</a>
+  </div>
+</footer>
+
+</body>
+</html>
