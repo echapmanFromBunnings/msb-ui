@@ -1067,6 +1067,73 @@ route('POST', /^\/api\/otel\/test$/, async (req, res) => {
   sendJson(res, 200, { ...result, status: otel.getStatus() });
 });
 
+// ---------------------------------------------------------------- self-update
+//
+// Conservative msb-ui updater. GET checks (fetch + compare, read-only);
+// POST pulls with --ff-only and never touches local changes. The server
+// process itself is NOT restarted — pulling changes to server.js needs a
+// restart, so the response carries a hint and the UI says so.
+
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const execFileP = promisify(execFile);
+
+async function git(args, timeoutMs = 30000) {
+  const r = await execFileP('git', ['-C', __dirname, ...args], { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+  return `${r.stdout || ''}${r.stderr || ''}`.trim();
+}
+
+route('GET', /^\/api\/self\/update$/, async (req, res) => {
+  const out = { isGitRepo: true, local: null, remote: null, behind: 0, ahead: 0, commits: [], dirty: false, note: null };
+  try {
+    out.local = (await git(['rev-parse', 'HEAD'])).trim();
+    const status = await git(['status', '--porcelain']);
+    out.dirty = status.length > 0;
+    try {
+      await git(['fetch', 'origin', 'main'], 45000);
+    } catch (e) {
+      out.note = `git fetch failed: ${String(e.message).slice(0, 200)}`;
+      return sendJson(res, 200, out);
+    }
+    out.remote = (await git(['rev-parse', 'origin/main'])).trim();
+    const counts = (await git(['rev-list', '--left-right', '--count', 'HEAD...origin/main'])).split(/\s+/).map(Number);
+    out.ahead = counts[0] || 0; out.behind = counts[1] || 0;
+    if (out.behind > 0) {
+      const log = await git(['log', '--oneline', `HEAD..origin/main`]);
+      out.commits = log.split(/\r?\n/).filter(Boolean).slice(0, 50);
+    }
+  } catch (e) {
+    out.isGitRepo = false;
+    out.note = `not a git checkout or git unavailable: ${String(e.message).slice(0, 200)}`;
+  }
+  sendJson(res, 200, out);
+});
+
+route('POST', /^\/api\/self\/update$/, async (req, res) => {
+  const out = { ok: false };
+  try {
+    const status = await git(['status', '--porcelain']);
+    if (status.length > 0) {
+      audit.append({ action: 'self update', args: ['refused: local changes present'], ok: false, exitCode: null, durationMs: 0 });
+      return fail(res, 409, 'Local changes would be overwritten by a pull. Commit or stash them first (git status in the repo).');
+    }
+    const before = (await git(['rev-parse', 'HEAD'])).trim();
+    const pullOut = await git(['pull', '--ff-only', 'origin', 'main'], 60000);
+    const after = (await git(['rev-parse', 'HEAD'])).trim();
+    audit.append({ action: 'self update', args: [`git pull --ff-only`, `${before.slice(0, 8)} -> ${after.slice(0, 8)}`], ok: true, exitCode: null, durationMs: 0 });
+    sendJson(res, 200, {
+      ok: true, before, after, changed: before !== after,
+      output: pullOut.slice(0, 2000),
+      restartHint: before !== after
+        ? 'Update applied. Restart the server (re-run msb-ui, or Ctrl+C + npm start) to run the new code.'
+        : 'Already up to date — no restart needed.',
+    });
+  } catch (e) {
+    audit.append({ action: 'self update', args: ['pull failed'], ok: false, exitCode: null, stderr: String(e.message).slice(0, 300) });
+    fail(res, 500, `Self-update failed: ${String(e.message).slice(0, 300)}`);
+  }
+});
+
 // ---------------------------------------------------------------- server
 
 function serveStatic(req, res, pathname) {

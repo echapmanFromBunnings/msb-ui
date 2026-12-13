@@ -3196,6 +3196,8 @@ function renderFaq(main) {
   }
   main.appendChild(panel);
 
+  main.appendChild(renderSelfUpdatePanel());
+
   main.appendChild(h('div', { class: 'panel section' },
     h('div', { class: 'panel-title' }, 'More help'),
     h('div', { class: 'btn-row' },
@@ -3203,6 +3205,83 @@ function renderFaq(main) {
       h('button', { class: 'btn', onclick: () => setView('guides') }, icon('book'), 'Guides'),
     ),
   ));
+}
+
+// About & updates panel — conservative self-update: the check is read-only
+// (git fetch + compare) and the pull is explicit, refuses on local changes,
+// and never restarts the server itself.
+function renderSelfUpdatePanel() {
+  const body = h('div', { id: 'self-update-body' },
+    h('div', { class: 'faint small' }, 'Checks the msb-ui git checkout against origin/main. Nothing is downloaded or changed until you explicitly update; local changes always block an update.'),
+  );
+  const panel = h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'About & updates'),
+    h('div', { class: 'flex wrap', style: 'gap:8px;align-items:center' },
+      h('button', { class: 'btn', id: 'self-check-btn', onclick: checkSelfUpdate }, 'Check for updates'),
+      body,
+    ),
+  );
+  return panel;
+}
+
+async function checkSelfUpdate() {
+  const body = $('#self-update-body');
+  const btn = $('#self-check-btn');
+  btn.disabled = true;
+  body.innerHTML = '';
+  body.appendChild(h('div', { class: 'faint small' }, 'Fetching origin/main…'));
+  try {
+    const d = await api('/api/self/update');
+    body.innerHTML = '';
+    if (!d.isGitRepo) {
+      body.appendChild(h('div', { class: 'msg error' }, esc(d.note || 'Not a git checkout — self-update unavailable.')));
+      return;
+    }
+    const short = (s) => (s || '').slice(0, 8);
+    body.appendChild(h('div', { class: 'flex wrap', style: 'gap:6px' },
+      h('span', { class: 'pill' }, `local ${short(d.local)}`),
+      d.remote ? h('span', { class: 'pill' }, `origin/main ${short(d.remote)}`) : null,
+      d.behind === 0 && d.ahead === 0 ? h('span', { class: 'pill running' }, 'up to date')
+        : d.behind > 0 ? h('span', { class: 'pill warn' }, `${d.behind} commit(s) behind`) : null,
+      d.ahead > 0 ? h('span', { class: 'pill warn' }, `${d.ahead} local commit(s) ahead`) : null,
+      d.dirty ? h('span', { class: 'pill crashed' }, 'local changes present') : null,
+    ));
+    if (d.note) body.appendChild(h('div', { class: 'faint small', style: 'margin-top:6px' }, esc(d.note)));
+    if (d.commits.length) {
+      body.appendChild(h('pre', { class: 'console small', style: 'margin-top:6px;max-height:180px;overflow:auto' }, esc(d.commits.join('\n'))));
+    }
+    if (d.behind > 0 && !d.dirty) {
+      body.appendChild(h('div', { style: 'margin-top:8px' },
+        h('button', {
+          class: 'btn primary sm',
+          onclick: (e) => {
+            const b = e.target.closest('button');
+            confirmAction(b, `Pull ${d.behind} commit(s) from origin/main?`, async () => {
+              b.disabled = true;
+              try {
+                const r = await api('/api/self/update', { method: 'POST' });
+                toast(r.changed ? 'msb-ui updated' : 'Already up to date', 'ok');
+                const msgBox = h('div', { class: `msg ${r.changed ? 'ok' : 'info'}`, style: 'margin-top:8px' }, r.restartHint);
+                if (r.changed && r.output) msgBox.appendChild(h('pre', { class: 'console small', style: 'margin-top:6px' }, esc(r.output)));
+                body.appendChild(msgBox);
+              } catch (err) {
+                toast(`Update failed: ${err.message}`, 'error', 9000);
+                body.appendChild(h('div', { class: 'msg error', style: 'margin-top:8px' }, esc(err.message)));
+                b.disabled = false;
+              }
+            });
+          },
+        }, 'Update now'),
+      ));
+    } else if (d.dirty) {
+      body.appendChild(h('div', { class: 'faint small', style: 'margin-top:6px' }, 'Commit or stash local changes before updating.'));
+    }
+  } catch (e) {
+    body.innerHTML = '';
+    body.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ================================================================

@@ -546,3 +546,18 @@ Most of this already existed (capture from Snapshots view + drawer, restore, rem
   pill, links to the release page) only when an update actually exists; when
   up to date nothing is shown — no version noise. Checked live: 0.8.5 =
   latest, chip absent; simulated newer version renders the chip correctly.
+## msb-ui self-update (gap item 5)
+
+- New `GET /api/self/update` (read-only): `git fetch origin main`, then
+  compare HEAD vs origin/main (behind/ahead counts, up to 50 commit subjects)
+  and detect local changes via `git status --porcelain`.
+- `POST /api/self/update` is explicit and conservative: it **refuses (409)**
+  when the working tree is dirty, pulls with `--ff-only` only, audits the
+  attempt either way, and **never restarts the server process** — the
+  response carries a restart hint because server.js changes need a restart to
+  take effect.
+- The affordance lives in Help → "About & updates" (a tool about the tool,
+  out of the operator dashboards). It shows local/remote SHAs, behind/ahead
+  and dirty state, the incoming commit list, and an "Update now" button that
+  only appears when an update is possible and the tree is clean. No auto-check
+  on page load — the user asks for it.
