@@ -255,3 +255,67 @@ Also fixed a stale "Node.js ≥ 18" mention in the Pages quick start
 serve 200 `image/svg+xml` from the server; Guides page shows all three
 figures at correct aspect ratios; `docs/index.html` figures load via
 file:// with relative paths.
+
+---
+
+## Security review pass, nav reorganisation, and Logs & Alerts (2026-12)
+
+**Prompt:** "Anything else to be addressed in here, security looks a bit
+odd. Can you review that, perhaps put it close to policies and a general
+logs and alerts page also."
+
+**What was odd about Security:** the page was ~5,000px tall. The audit
+log panel (100 rows at ~40px each) buried the actual security content,
+and the view mixed in *two* policy systems (the `np-*` URL allow-list
+editor and an "Enterprise policies" summary) that duplicated the
+dedicated Policies view. It read as a junk drawer.
+
+**Restructure (judgement call, recorded here):**
+- **Security** is now just posture: isolation-model summary as a
+  two-column "This UI adds / This UI does not" grid (`.posture-grid`,
+  stacks under 900px), a per-sandbox posture table (state pill, egress
+  pill, policy binding, Inspect link), and registry credentials.
+  ~1 screen instead of ~7.
+- **Audit log moved** to the new **Logs & Alerts** view.
+- **`np-*` quick allow-list editor moved** to the Policies view (it is
+  egress policy; it now sits with bindings and carries a note
+  distinguishing stored intent from bound policy objects).
+- **Nav**: new "Governance" section grouping Policies → Security →
+  Logs & Alerts, adjacent as requested. Help stays grouped below.
+
+**Egress-pill correctness fix:** the per-sandbox posture rows originally
+showed "egress open" for any sandbox without an `np-*` intent — wrong
+for sandboxes restricted by a *bound policy* (e.g. `test-strict-google`,
+which was created default-deny with one allowed domain). The pill now
+prefers stored intent, then the bound policy's egress summary, then
+falls back to "egress open" with an explanatory tooltip.
+
+**Logs & Alerts (new view):**
+- *Alerts* — derived only, nothing newly persisted, and cleared when
+  the underlying condition clears: crashed/errored sandboxes (critical),
+  blocked operations in the last 24h (critical — real evidence: the
+  strict-policy sandbox's denied `wget google.com` attempts), failed
+  operations aggregated (warning, with the latest stderr line), and
+  live resource pressure (memory ≥ 80% of limit or CPU ≥ 90%, checked
+  against /metrics for running sandboxes only while the view is open).
+- *Audit timeline* — the full append-only log, client-side filters:
+  free-text (action + args + stderr), action, result, time window.
+  Result pill distinguishes ok / exit-code failures / **blocked**
+  (policy denials). Polls every 10s while the view is open.
+
+**Found and fixed along the way:** the drawer has no `security` tab
+(Overview/Metrics/Console/Logs only — the effective policy lives in the
+Overview tab's Security section), yet several links and texts pointed
+at "the drawer's security tab", silently landing on a blank drawer
+body. `renderDrawer` now falls back to the Overview tab for unknown
+tab ids, and the Security-view links plus Policies/Guides text point
+at the right place. Also refreshed FAQ/tour copy for the new nav.
+
+**Verified live** (browser, msb 0.8.5): nav groups render correctly;
+Security is ~720px with both posture columns and the posture row shows
+`allow-list (1) / policy strict-test-google`; Policies shows bindings +
+quick allow-lists; Logs & Alerts renders 93 audit rows with working
+filters (text=wget → 16 rows; ok 58 + failed 35 = 93) and real derived
+alerts (7 blocked ops, 35 failed ops in 24h); drawer open with tab
+'security' now renders the overview fallback with content; no
+horizontal overflow anywhere.

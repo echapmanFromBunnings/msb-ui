@@ -258,6 +258,16 @@ textarea.input { resize: vertical; min-height: 60px; }
 .audit-table td { font-family: var(--font-mono); font-size: var(--fs-xs); }
 .audit-args { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* ---------------- security posture + logs & alerts ---------------- */
+.posture-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 900px) { .posture-grid { grid-template-columns: 1fr; } }
+
+.alert { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--border); margin-bottom: 8px; background: var(--bg-2); }
+.alert.warn { border-color: rgba(210,153,34,0.4); background: var(--yellow-bg); }
+.alert.danger { border-color: rgba(248,81,73,0.4); background: var(--red-bg); }
+.alert-head { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); flex-wrap: wrap; }
+.alert-detail { font-size: var(--fs-xs); color: var(--text-muted); overflow-wrap: anywhere; }
+
 /* ---------------- drawer ---------------- */
 .drawer {
   width: var(--drawer-w); min-width: var(--drawer-w);

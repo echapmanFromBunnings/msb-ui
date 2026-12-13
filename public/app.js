@@ -183,6 +183,7 @@ const ICONS = {
   policy: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="1.5" width="11" height="13" rx="1.5"/><path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3"/></svg>',
   rocket: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9.5 2.5c2-1.2 4-1 4-1s.2 2-1 4c-1 1.7-3 3.4-4.6 4.4L5 12.6l-1.6-1.6-1.6-1.6 2.7-2.9C5.5 5 7.6 3.4 9.5 2.5z"/><circle cx="10.2" cy="5.8" r="1.1"/><path d="M4 12l-1.5 1.5M6.5 13.5 5 12"/></svg>',
   help: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M6.2 6.2A1.9 1.9 0 0 1 8 5c1 0 1.9.8 1.9 1.8 0 1.2-1.1 1.5-1.6 2.1-.2.3-.3.6-.3 1"/><circle cx="8" cy="11.8" r=".7" fill="currentColor" stroke="none"/></svg>',
+  logs: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2a4 4 0 0 1 4 4v2.6l1.2 2.2H2.8L4 8.6V6a4 4 0 0 1 4-4z"/><path d="M6.5 13a1.6 1.6 0 0 0 3 0"/></svg>',
 };
 function icon(name) {
   return h('span', { class: 'icon', html: ICONS[name] || '', style: 'display:inline-flex;width:14px;height:14px' });
@@ -378,22 +379,12 @@ async function pollPolicies() {
 }
 
 async function pollAudit() {
-  if (state.view !== 'security') return;
+  if (state.view !== 'logs') return;
   try {
-    const d = await api('/api/audit?limit=100');
-    const tbody = $('#audit-body');
-    if (!tbody) return;
-    tbody.innerHTML = '';
-    for (const e of (d.entries || [])) {
-      tbody.appendChild(h('tr', {},
-        h('td', { class: 'nowrap' }, timeHM(new Date(e.ts))),
-        h('td', {}, h('span', { class: e.ok ? 'pill running' : 'pill crashed' }, esc(e.ok ? 'ok' : `exit ${e.exitCode ?? '?'}`))),
-        h('td', {}, esc(e.action)),
-        h('td', { class: 'audit-args', title: esc((e.args || []).join(' ')) }, esc((e.args || []).join(' '))),
-        h('td', { class: 'nowrap faint' }, e.durationMs != null ? `${e.durationMs}ms` : ''),
-      ));
-    }
-    if (!(d.entries || []).length) tbody.appendChild(h('tr', {}, h('td', { colspan: 5, class: 'faint' }, 'No mutating operations recorded yet.')));
+    const d = await api('/api/audit?limit=500');
+    state.auditEntries = d.entries || [];
+    renderAuditTable();
+    renderLogsAlerts();
   } catch { /* ignore */ }
 }
 
@@ -406,8 +397,13 @@ const VIEWS = [
   { id: 'sandboxes', label: 'Sandboxes', icon: 'sandbox' },
   { id: 'images', label: 'Images', icon: 'image' },
   { id: 'snapshots', label: 'Snapshots', icon: 'snapshot' },
+];
+
+// Governance area: policy definition, posture/credentials, and the audit trail.
+const GOV_VIEWS = [
   { id: 'policies', label: 'Policies', icon: 'policy' },
   { id: 'security', label: 'Security', icon: 'security' },
+  { id: 'logs', label: 'Logs & Alerts', icon: 'logs' },
 ];
 
 // Help section: onboarding, runbooks, FAQ — grouped under one nav label.
@@ -425,6 +421,13 @@ function renderNav() {
       class: 'nav-item' + (state.view === v.id ? ' active' : ''),
       onclick: () => setView(v.id),
     }, icon(v.icon), v.label, h('span', { class: 'nav-badge hidden', 'data-badge': v.id })));
+  }
+  nav.appendChild(h('div', { class: 'nav-section' }, 'Governance'));
+  for (const v of GOV_VIEWS) {
+    nav.appendChild(h('button', {
+      class: 'nav-item' + (state.view === v.id ? ' active' : ''),
+      onclick: () => setView(v.id),
+    }, icon(v.icon), v.label));
   }
   nav.appendChild(h('div', { class: 'nav-section' }, 'Help'));
   for (const v of HELP_VIEWS) {
@@ -461,6 +464,7 @@ function setView(view) {
   else if (view === 'snapshots') renderSnapshots(main);
   else if (view === 'policies') renderPolicies(main);
   else if (view === 'security') renderSecurity(main);
+  else if (view === 'logs') renderLogs(main);
   else if (view === 'getstarted') renderGetStarted(main);
   else if (view === 'guides') renderGuides(main);
   else if (view === 'faq') renderFaq(main);
@@ -877,7 +881,7 @@ function egressSummary(p) {
 
 function renderPolicies(main) {
   main.appendChild(viewHeader('Policies', 'reusable rule sets applied at sandbox creation',
-    h('button', { class: 'btn', onclick: () => { pollPolicies().then(() => setView('policies')); } }, icon('refresh'), 'Refresh'),
+    h('button', { class: 'btn', onclick: () => { setView('policies'); } }, icon('refresh'), 'Refresh'),
     h('button', { class: 'btn primary', onclick: () => openPolicySlideOver() }, 'New policy'),
   ));
 
@@ -899,7 +903,28 @@ function renderPolicies(main) {
     h('div', { id: 'policy-bindings' }),
   );
   main.appendChild(bindPanel);
+
+  // per-sandbox quick allow-lists (name-keyed intent, no policy object needed)
+  main.appendChild(h('div', { class: 'panel', style: 'margin-top:12px' },
+    h('div', { class: 'panel-title' }, 'Per-sandbox quick allow-lists'),
+    h('div', { class: 'small muted', style: 'margin-bottom:10px' }, 'Quick name-keyed egress intent — an alternative to binding a policy object when you just need one sandbox restricted. Like policies, these are applied at sandbox creation (the CLI fixes network config then); editing here updates the stored intent — recreate the sandbox to apply it. The Security section of the sandbox overview tab shows its effective policy.'),
+    h('div', { id: 'np-list' }),
+    h('div', { class: 'form-row', style: 'margin-top:10px' },
+      h('div', { class: 'field' }, h('label', {}, 'Sandbox name'), h('input', { class: 'input mono', id: 'np-name', placeholder: 'sandbox name', list: 'np-names' })),
+      h('datalist', { id: 'np-names' }, ...(state.sandboxes || []).map((sb) => h('option', { value: sbName(sb) }))),
+      h('div', { class: 'field' }, h('label', {}, 'Mode'), h('select', { class: 'input', id: 'np-mode' },
+        h('option', { value: 'open' }, 'open'), h('option', { value: 'allowlist' }, 'allowlist'), h('option', { value: 'deny' }, 'deny'))),
+    ),
+    h('div', { class: 'field', style: 'margin-top:8px' }, h('label', {}, 'Allowed domains (one per line)'),
+      h('textarea', { class: 'input mono', id: 'np-domains', rows: 3, placeholder: 'api.github.com\n*.python.org' })),
+    h('div', { class: 'flex', style: 'margin-top:8px' },
+      h('button', { class: 'btn primary sm', onclick: saveNetPolicy }, 'Save policy'),
+      h('button', { class: 'btn sm', onclick: clearNetPolicy }, 'Clear'),
+    ),
+    h('div', { id: 'np-msg' }),
+  ));
   renderPolicyList();
+  pollNetPolicies().then(renderNetPolicyList);
 }
 
 function renderPolicyList() {
@@ -1337,24 +1362,48 @@ function renderCheckpoints(group, data) {
 // ================================================================
 
 function renderSecurity(main) {
-  main.appendChild(viewHeader('Security', 'audit, network policy, credentials, posture',
-    h('button', { class: 'btn', onclick: () => { pollAudit(); pollNetPolicies(); pollRegistries(); } }, icon('refresh'), 'Refresh'),
+  main.appendChild(viewHeader('Security', 'isolation posture & host-side credentials',
+    h('button', { class: 'btn', onclick: () => { pollRegistries(); pollSandboxes().then(renderSecAlerts); } }, icon('refresh'), 'Refresh'),
   ));
 
-  // posture note
+  // posture — scannable two-column summary instead of a wall of paragraphs
   main.appendChild(h('div', { class: 'panel section' },
-    h('div', { class: 'panel-title' }, 'Isolation model & what this UI does / doesn\u2019t protect'),
-    h('div', { class: 'small muted', style: 'line-height:1.7' },
-      h('p', {}, 'microsandbox runs each sandbox as a hardware-virtualized microVM (Windows Hypervisor Platform on this host) with its own kernel. Guest escapes require breaking out of the hypervisor, not just a kernel exploit — a much higher bar than containers.'),
-      h('p', { html: '<strong>This UI protects:</strong> it only talks to the local msb CLI over loopback (127.0.0.1), records every mutating CLI call to an append-only audit log, never passes registry passwords to sandboxes (they go over stdin into the OS credential store), and redacts secret-looking arguments from the audit log.' }),
-      h('p', { html: '<strong>This UI does not:</strong> provide authentication (any local process can reach the API), protect the host from a malicious sandbox launched <em>outside</em> this UI, or enforce network policy on sandboxes that already exist — network rules are fixed at sandbox creation by the CLI, so policy edits apply on the next create. Enforcement itself is native microVM networking (DNS + TLS-SNI classification with default-deny), not something this UI adds.' }),
+    h('div', { class: 'panel-title' }, 'Isolation model'),
+    h('p', { class: 'small muted', style: 'line-height:1.7;margin-bottom:10px' }, 'Every sandbox is a hardware-virtualized microVM (Windows Hypervisor Platform on this host) with its own kernel. Escaping one requires breaking out of the hypervisor — a much higher bar than container isolation. This view tells you what this UI does and does not add on top of that.'),
+    h('div', { class: 'posture-grid' },
+      h('div', { class: 'callout ok', style: 'margin:0' },
+        h('strong', {}, 'This UI adds'),
+        h('ul', {},
+          h('li', {}, 'Loopback-only API — the server binds to 127.0.0.1 and nothing else.'),
+          h('li', {}, 'An append-only audit log of every mutating CLI call (see Logs & Alerts).'),
+          h('li', {}, 'Credential hygiene — registry passwords go over stdin into the OS credential store, are redacted from the audit log, and never enter guests.'),
+        ),
+      ),
+      h('div', { class: 'callout warn', style: 'margin:0' },
+        h('strong', {}, 'This UI does not'),
+        h('ul', {},
+          h('li', {}, 'Authenticate you — any local process can reach the API. Keep the machine trusted.'),
+          h('li', {}, 'Protect against sandboxes launched outside this UI (direct msb use bypasses its policy gateway).'),
+          h('li', {}, 'Change a running sandbox\u2019s network policy — egress rules are native and fixed at create time (recreate to apply edits).'),
+        ),
+      ),
     ),
+    h('div', { class: 'small muted', style: 'margin-top:10px' },
+      'Enforcement itself is native microVM networking (DNS + TLS-SNI classification, default-deny) from microsandbox — see ',
+      h('a', { href: '#', onclick: (e) => { e.preventDefault(); setView('policies'); } }, 'Policies'),
+      ' for the rules you define and ',
+      h('a', { href: '#', onclick: (e) => { e.preventDefault(); setView('logs'); } }, 'Logs & Alerts'),
+      ' for the audit trail.'),
   ));
 
-  const grid = h('div', { class: 'two-col' });
+  // per-sandbox security posture at a glance (cheap: state + stored intent only)
+  main.appendChild(h('div', { class: 'panel section', style: 'margin-top:12px' },
+    h('div', { class: 'panel-title' }, 'Sandbox posture', h('span', { class: 'spacer' }), h('a', { href: '#', onclick: (e) => { e.preventDefault(); setView('sandboxes'); } }, 'open sandboxes →')),
+    h('div', { id: 'sec-sb-rows' }, h('div', { class: 'faint small' }, 'Loading…')),
+  ));
 
   // registries
-  const regPanel = h('div', { class: 'panel' },
+  main.appendChild(h('div', { class: 'panel section', style: 'margin-top:12px' },
     h('div', { class: 'panel-title' }, 'Registry credentials'),
     h('div', { class: 'small muted', style: 'margin-bottom:10px' }, 'Passwords are stored by msb in the OS credential store (', h('span', { id: 'reg-store-name' }, 'this machine\u2019s keyring'), ') via ', h('span', { class: 'mono' }, 'msb registry login'), ', sent over stdin — never via argv, logs, or this page after submit. They are never exposed to sandbox guests. On macOS this UI additionally keeps a reference copy in the Keychain under the ', h('span', { class: 'mono' }, 'msb-ui'), ' service.'),
     h('pre', { class: 'console', id: 'reg-list', style: 'min-height:0;max-height:120px;margin-bottom:10px' }, 'loading…'),
@@ -1366,71 +1415,50 @@ function renderSecurity(main) {
     ),
     h('div', { id: 'reg-msg' }),
     h('div', { id: 'reg-logout-row', class: 'flex wrap', style: 'margin-top:8px' }),
-  );
-  grid.appendChild(regPanel);
-
-  // net policies
-  const npPanel = h('div', { class: 'panel' },
-    h('div', { class: 'panel-title' }, 'Sandbox URL allow-lists'),
-    h('div', { class: 'small muted', style: 'margin-bottom:10px' }, 'Policies are applied when a sandbox is created (the CLI fixes network config at creation). Editing a policy here updates the stored intent — recreate the sandbox to apply it. The security tab of a sandbox shows its effective policy.'),
-    h('div', { id: 'np-list' }),
-    h('div', { class: 'form-row', style: 'margin-top:10px' },
-      h('div', { class: 'field' }, h('label', {}, 'Sandbox name'), h('input', { class: 'input mono', id: 'np-name', placeholder: 'sandbox name', list: 'np-names' })),
-      h('datalist', { id: 'np-names' }, ...state.sandboxes.map((sb) => h('option', { value: sbName(sb) }))),
-      h('div', { class: 'field' }, h('label', {}, 'Mode'), h('select', { class: 'input', id: 'np-mode' },
-        h('option', { value: 'open' }, 'open'), h('option', { value: 'allowlist' }, 'allowlist'), h('option', { value: 'deny' }, 'deny'))),
-    ),
-    h('div', { class: 'field', style: 'margin-top:8px' }, h('label', {}, 'Allowed domains (one per line)'),
-      h('textarea', { class: 'input mono', id: 'np-domains', rows: 3, placeholder: 'api.github.com\n*.python.org' })),
-    h('div', { class: 'flex', style: 'margin-top:8px' },
-      h('button', { class: 'btn primary sm', onclick: saveNetPolicy }, 'Save policy'),
-      h('button', { class: 'btn sm', onclick: clearNetPolicy }, 'Clear'),
-    ),
-    h('div', { id: 'np-msg' }),
-  );
-  grid.appendChild(npPanel);
-  main.appendChild(grid);
-
-  // policy objects + bindings summary
-  const polPanel = h('div', { class: 'panel section', style: 'margin-top:12px' },
-    h('div', { class: 'panel-title' }, 'Enterprise policies', h('span', { class: 'spacer' }), h('a', { href: '#', onclick: (e) => { e.preventDefault(); setView('policies'); } }, 'manage →')),
-    h('div', { class: 'small muted', style: 'margin-bottom:8px' }, 'Egress and resource limits are enforced natively by the microVM at create time. Tool rules have no native msb equivalent — they are enforced at this UI\u2019s exec gateway only, so direct msb use bypasses them (labelled honestly on each rule).'),
-    h('div', { id: 'sec-policy-bindings' }),
-  );
-  main.appendChild(polPanel);
-
-  // audit log
-  main.appendChild(h('div', { class: 'panel section', style: 'margin-top:12px' },
-    h('div', { class: 'panel-title' }, 'Operation audit log', h('span', { class: 'spacer' }), h('span', { class: 'faint small' }, 'every mutating CLI call made through this UI · newest first')),
-    h('table', { class: 'table audit-table' },
-      h('thead', {}, h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Result'), h('th', {}, 'Action'), h('th', {}, 'Arguments'), h('th', {}, 'Duration'))),
-      h('tbody', { id: 'audit-body' }, h('tr', {}, h('td', { colspan: 5, class: 'faint' }, 'Loading…'))),
-    ),
   ));
 
-  pollAudit();
-  pollNetPolicies().then(renderNetPolicyList);
   pollRegistries();
-  pollPolicies().then(renderSecBindings);
-  viewTimer = setInterval(() => { pollAudit(); renderNetPolicyList(); pollPolicies().then(renderSecBindings); }, 10000);
+  pollSandboxes().then(renderSecAlerts);
+  viewTimer = setInterval(() => pollSandboxes().then(renderSecAlerts), 10000);
 }
 
-function renderSecBindings() {
-  const wrap = $('#sec-policy-bindings');
+// Per-sandbox posture rows on the Security view: state + egress intent + policy binding.
+async function renderSecAlerts() {
+  const wrap = $('#sec-sb-rows');
   if (!wrap) return;
   wrap.innerHTML = '';
-  const names = Object.keys(state.policies);
-  const binds = Object.entries(state.bindings);
-  if (!names.length && !binds.length) {
-    wrap.appendChild(h('div', { class: 'faint small' }, 'No policy objects defined yet — see the Policies view.'));
+  const rows = state.sandboxes || [];
+  if (!rows.length) {
+    wrap.appendChild(h('div', { class: 'empty-state' },
+      h('div', {}, 'No sandboxes.'),
+      h('div', { class: 'muted small' }, 'Nothing to assess — create a sandbox to see its egress posture and policy binding here.'),
+    ));
     return;
   }
-  for (const id of names.sort()) {
-    const p = state.policies[id];
-    const bound = binds.filter(([, b]) => b.policyId === id).map(([n]) => n);
-    wrap.appendChild(h('div', { class: 'finding', style: 'margin-bottom:4px' },
-      h('span', { class: 'mono', style: 'font-weight:600' }, esc(id)),
-      h('span', { class: 'muted small' }, `${esc(egressSummary(p))} · tools ${p.tools?.mode || 'off'} · ${bound.length ? 'applied to ' + bound.map(esc).join(', ') : 'not applied'}`),
+  let nets = {};
+  try { nets = (await api('/api/net-policies'))?.policies || {}; } catch { /* ignore */ }
+  for (const sb of rows) {
+    const name = sbName(sb);
+    const status = sbStatus(sb);
+    const np = nets[name];
+    const bind = state.bindings && state.bindings[name];
+    const pol = bind && state.policies && state.policies[bind.policyId];
+    const pill = statusPill(status);
+    // stored intent beats bound policy for display; bound policy beats blanket "open"
+    let egressEl;
+    if (np && np.mode === 'deny') egressEl = h('span', { class: 'pill danger', title: 'Stored per-sandbox egress intent' }, 'network off');
+    else if (np && np.mode === 'allowlist') egressEl = h('span', { class: 'pill running', title: 'Stored per-sandbox egress intent' }, `allow-list (${(np.domains || []).length})`);
+    else if (pol) egressEl = h('span', { class: 'pill running', title: `From bound policy ${bind.policyId} — effective config is fixed at create time` }, egressSummary(pol));
+    else egressEl = h('span', { class: 'pill warn', title: 'No stored egress intent or policy — egress is open unless the creator restricted it at create time' }, 'egress open');
+    wrap.appendChild(h('div', { class: 'finding' },
+      h('a', { href: '#', onclick: (e) => { e.preventDefault(); openDrawer(name, 'security'); }, class: 'mono', style: 'font-weight:600' }, esc(name)),
+      pill,
+      egressEl,
+      bind
+        ? h('span', { class: 'muted small' }, `policy ${bind.policyId}`)
+        : h('span', { class: 'faint small' }, 'no policy bound'),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn sm', onclick: () => openDrawer(name, 'security') }, 'Inspect →'),
     ));
   }
 }
@@ -1549,6 +1577,200 @@ const DRAWER_TABS = [
 
 let drawerTimer = null;
 
+// ----------------------------------------------------------------
+//  Logs & Alerts view — audit timeline + derived alerts
+// ----------------------------------------------------------------
+const logsFilters = { q: '', action: '', result: '', window: '' };
+
+function entrySeverity(e) {
+  if (/blocked/i.test(e.action || '')) return 'blocked';
+  if (!e.ok) return 'warn';
+  return 'ok';
+}
+
+function timeWindowMs(w) {
+  if (w === '1h') return 3600e3;
+  if (w === '24h') return 86400e3;
+  if (w === '7d') return 7 * 86400e3;
+  return Infinity;
+}
+
+function filteredEntries() {
+  const cutoff = Date.now() - timeWindowMs(logsFilters.window);
+  return (state.auditEntries || []).filter((e) => {
+    if (cutoff !== Infinity && new Date(e.ts).getTime() < cutoff) return false;
+    if (logsFilters.result === 'ok' && !e.ok) return false;
+    if (logsFilters.result === 'failed' && e.ok) return false;
+    if (logsFilters.action && e.action !== logsFilters.action) return false;
+    if (logsFilters.q) {
+      const hay = `${e.action} ${(e.args || []).join(' ')} ${e.stderr || ''}`.toLowerCase();
+      if (!hay.includes(logsFilters.q.toLowerCase())) return false;
+    }
+    return true;
+  });
+}
+
+function renderAuditTable() {
+  const tbody = $('#audit-body');
+  if (!tbody) return;
+  const entries = filteredEntries();
+  tbody.innerHTML = '';
+  if (!entries.length) {
+    tbody.appendChild(h('tr', {}, h('td', { colspan: 5, class: 'faint' },
+      (state.auditEntries || []).length ? 'No entries match the current filters.' : 'No mutating operations recorded yet.')));
+    return;
+  }
+  for (const e of entries.slice(0, 300)) {
+    const sev = entrySeverity(e);
+    const argsText = (e.args || []).join(' ');
+    const errLine = e.stderr ? String(e.stderr).split('\n')[0].slice(0, 300) : '';
+    tbody.appendChild(h('tr', {},
+      h('td', { class: 'nowrap faint' }, timeHM(new Date(e.ts))),
+      h('td', {}, h('span', { class: sev === 'ok' ? 'pill running' : sev === 'blocked' ? 'pill danger' : 'pill crashed' },
+        sev === 'blocked' ? 'blocked' : e.ok ? 'ok' : `exit ${e.exitCode ?? '?'}`)),
+      h('td', { class: 'mono' }, esc(e.action)),
+      h('td', { class: 'mono small audit-args', title: esc(`${argsText}${errLine ? '\n' + errLine : ''}`) }, esc(argsText)),
+      h('td', { class: 'nowrap faint' }, e.durationMs != null ? `${e.durationMs}ms` : ''),
+    ));
+  }
+}
+
+function renderLogsAlerts() {
+  const wrap = $('#alerts-wrap');
+  if (!wrap) return;
+  const alerts = [];
+
+  // crashed / errored sandboxes
+  for (const sb of (state.sandboxes || [])) {
+    const st = sbStatus(sb);
+    if (/crash|error|fail/.test(String(st).toLowerCase())) {
+      alerts.push({
+        sev: 'danger', title: `Sandbox "${sbName(sb)}" is ${st}`,
+        detail: `Image ${sbImage(sb) || '?'}. Inspect it for the failure, then stop/remove and recreate.`, time: null,
+      });
+    }
+  }
+
+  const entries = state.auditEntries || [];
+  const last24 = entries.filter((e) => Date.now() - new Date(e.ts).getTime() < 86400e3);
+
+  // policy blocks (egress or tool-policy denials)
+  const blocked = last24.filter((e) => /blocked/i.test(e.action || ''));
+  if (blocked.length) {
+    alerts.push({
+      sev: 'danger',
+      title: `${blocked.length} blocked operation${blocked.length > 1 ? 's' : ''} in the last 24 h`,
+      detail: 'A policy denied one or more actions (egress or tool allow-list). Latest: ' + blocked[0].action + ((blocked[0].args || []).length ? ' — ' + blocked[0].args.join(' ') : ''),
+      time: blocked[0].ts,
+    });
+  }
+
+  // failed operations aggregated
+  const failed = last24.filter((e) => !e.ok);
+  if (failed.length) {
+    const latest = failed[0];
+    const errLine = latest.stderr ? ' — ' + String(latest.stderr).split('\n')[0].slice(0, 160) : '';
+    alerts.push({
+      sev: 'warn',
+      title: `${failed.length} failed operation${failed.length > 1 ? 's' : ''} in the last 24 h`,
+      detail: `Latest: ${latest.action}${errLine}`,
+      time: latest.ts,
+    });
+  }
+
+  wrap.innerHTML = '';
+  if (!alerts.length) {
+    wrap.appendChild(h('div', { class: 'callout ok' },
+      h('span', {}, 'No active alerts — sandboxes healthy, no failures or policy blocks recorded recently.')));
+  } else {
+    for (const a of alerts) {
+      wrap.appendChild(h('div', { class: `alert ${a.sev}` },
+        h('div', { class: 'alert-head' },
+          h('span', { class: `pill ${a.sev === 'danger' ? 'danger' : 'warn'}` }, a.sev === 'danger' ? 'critical' : 'warning'),
+          h('strong', {}, a.title),
+          a.time ? h('span', { class: 'faint small', style: 'margin-left:auto' }, timeAgo(new Date(a.time))) : null,
+        ),
+        h('div', { class: 'alert-detail' }, a.detail),
+      ));
+    }
+  }
+  deriveResourceAlerts(wrap);
+}
+
+// resource-pressure alerts: live check on running sandboxes only
+async function deriveResourceAlerts(wrap) {
+  const running = (state.sandboxes || []).filter(isRunning).slice(0, 6);
+  for (const sb of running) {
+    try {
+      const m = await api(`/api/sandboxes/${encodeURIComponent(sbName(sb))}/metrics`);
+      const mem = Number(m.memory_bytes) || 0;
+      const lim = Number(m.memory_limit_bytes) || 0;
+      const cpu = Number(m.cpu_percent) || 0;
+      if (lim > 0 && mem / lim >= 0.8) {
+        wrap.appendChild(h('div', { class: 'alert warn' },
+          h('div', { class: 'alert-head' },
+            h('span', { class: 'pill warn' }, 'warning'),
+            h('strong', {}, `"${sbName(sb)}" is at ${Math.round((mem / lim) * 100)}% of its memory limit`),
+          ),
+          h('div', { class: 'alert-detail' }, `${(mem / 1048576).toFixed(0)} MiB of ${(lim / 1048576).toFixed(0)} MiB. Workloads may OOM — consider a policy with a higher memory allowance.`),
+        ));
+      } else if (cpu >= 90) {
+        wrap.appendChild(h('div', { class: 'alert warn' },
+          h('div', { class: 'alert-head' },
+            h('span', { class: 'pill warn' }, 'warning'),
+            h('strong', {}, `"${sbName(sb)}" CPU at ${cpu}%`),
+          ),
+          h('div', { class: 'alert-detail' }, 'Sustained high CPU — check what is running inside the guest.'),
+        ));
+      }
+    } catch { /* metrics unavailable — skip */ }
+  }
+}
+
+function renderLogs(main) {
+  main.appendChild(viewHeader('Logs & Alerts', 'audit trail & derived alerts',
+    h('button', { class: 'btn', onclick: () => { pollAudit(); pollSandboxes().then(renderLogsAlerts); } }, icon('refresh'), 'Refresh'),
+  ));
+
+  main.appendChild(h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Alerts'),
+    h('div', { class: 'small muted', style: 'margin-bottom:10px' }, 'Derived from sandbox state, the operation audit log, and live metrics — nothing new is persisted. Alerts clear when the underlying condition clears.'),
+    h('div', { id: 'alerts-wrap' }),
+  ));
+
+  const actions = [...new Set((state.auditEntries || []).map((e) => e.action))].sort();
+  const filterBar = h('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;margin-bottom:10px' },
+    h('input', { class: 'input', style: 'max-width:260px', placeholder: 'Filter text…', value: logsFilters.q,
+      oninput: (ev) => { logsFilters.q = ev.target.value; renderAuditTable(); } }),
+    h('select', { class: 'input', style: 'width:auto', onchange: (ev) => { logsFilters.action = ev.target.value; renderAuditTable(); } },
+      h('option', { value: '' }, 'All actions'),
+      ...actions.map((a) => h('option', { value: a, selected: logsFilters.action === a }, a))),
+    h('select', { class: 'input', style: 'width:auto', onchange: (ev) => { logsFilters.result = ev.target.value; renderAuditTable(); } },
+      h('option', { value: '', selected: logsFilters.result === '' }, 'All results'),
+      h('option', { value: 'ok', selected: logsFilters.result === 'ok' }, 'Succeeded'),
+      h('option', { value: 'failed', selected: logsFilters.result === 'failed' }, 'Failed')),
+    h('select', { class: 'input', style: 'width:auto', onchange: (ev) => { logsFilters.window = ev.target.value; renderAuditTable(); } },
+      h('option', { value: '', selected: logsFilters.window === '' }, 'All time'),
+      h('option', { value: '1h', selected: logsFilters.window === '1h' }, 'Last hour'),
+      h('option', { value: '24h', selected: logsFilters.window === '24h' }, 'Last 24 h'),
+      h('option', { value: '7d', selected: logsFilters.window === '7d' }, 'Last 7 days')),
+  );
+
+  main.appendChild(h('div', { class: 'panel', style: 'margin-top:12px' },
+    h('div', { class: 'panel-title' }, 'Operation audit log'),
+    h('div', { class: 'small muted', style: 'margin-bottom:10px' }, 'Append-only log of every mutating CLI call made through this UI (sensitive args redacted). Operations run outside the UI are not captured.'),
+    filterBar,
+    h('table', { class: 'table audit-table' },
+      h('thead', {}, h('tr', {},
+        h('th', {}, 'Time'), h('th', {}, 'Result'), h('th', {}, 'Action'), h('th', {}, 'Args'), h('th', {}, 'Duration'))),
+      h('tbody', { id: 'audit-body' }),
+    ),
+  ));
+
+  viewTimer = setInterval(pollAudit, 10000);
+  pollAudit();
+}
+
 function openDrawer(name, tab = 'overview') {
   state.drawer = { name, tab };
   const sb = state.sandboxes.find((s) => sbName(s) === name);
@@ -1601,10 +1823,11 @@ async function renderDrawer(sb) {
   const body = h('div', { class: 'drawer-body', id: 'drawer-body' });
   dr.appendChild(body);
 
-  if (tab === 'overview') renderOverviewTab(body, sb);
-  else if (tab === 'metrics') renderMetricsTab(false);
+  // unknown tab ids fall back to overview so links can never land on a blank drawer
+  if (tab === 'metrics') renderMetricsTab(false);
   else if (tab === 'exec') renderExecTab(body);
   else if (tab === 'logs') renderLogsTab(body);
+  else renderOverviewTab(body, sb);
 }
 
 // ------------------------------------------------------- overview + security
@@ -2127,8 +2350,8 @@ function renderFaq(main) {
     ['Why did my sandbox stop by itself?', `This host idles sandboxes out quickly (~60s without activity). A sandbox you walked away from is almost certainly <strong>Stopped</strong> — start it again. Snapshot and fork need a live runtime, so start first if either is greyed out.`],
     ['Snapshot / image removal fails — what gives?', `A known msb 0.8.5 quirk: removing a snapshot <em>group</em> requires the ${IC}--checkpoint${ci} flag, and some removal paths report a misleading ${IC}Not authorized${ci} (a Docker Hub 401 quirk) when the real problem is a missing image. The UI\u2019s Snapshots view applies the workaround for you.`],
     ['Why do pulls of some images fail with "Not authorized"?', `Docker Hub returns 401 for both <em>private without credentials</em> and <em>simply nonexistent</em> images. For genuinely private images, store credentials first (Security → Registry credentials); if it still fails, check the image reference exists.`],
-    ['Does msb-ui collect telemetry or phone home?', `No. It has <strong>zero npm dependencies</strong>, makes no outbound requests, binds to 127.0.0.1 only, and every mutating CLI call is written to a local append-only audit log you can read in the Security view. Event history and exec history live in your browser\u2019s localStorage.`],
-    ['Can I see who did what?', `Every mutating call made through the UI (create/start/stop/remove/exec, policy changes, pulls) is appended to a server-side audit log with timestamp, endpoint, arguments and exit code — viewable in Security → Operation audit log. It covers UI actions only; direct CLI use is not captured.`],
+    ['Does msb-ui collect telemetry or phone home?', `No. It has <strong>zero npm dependencies</strong>, makes no outbound requests, binds to 127.0.0.1 only, and every mutating CLI call is written to a local append-only audit log you can read in Logs & Alerts. Event history and exec history live in your browser\u2019s localStorage.`],
+    ['Can I see who did what?', `Every mutating call made through the UI (create/start/stop/remove/exec, policy changes, pulls) is appended to a server-side audit log with timestamp, endpoint, arguments and exit code — viewable in Logs & Alerts → Operation audit log. It covers UI actions only; direct CLI use is not captured.`],
     ['How do I run msb-ui?', `${IC}npm start${ci} in the msb-ui folder, then open ${IC}http://127.0.0.1:4173${ci}. No install step, no dependencies — just Node. See README.md for details.`],
   ];
 
@@ -2158,7 +2381,7 @@ function renderFaq(main) {
 const TOUR_STEPS = [
   {
     sel: '.sidebar', title: 'Your workspace',
-    body: 'Everything lives here: sandboxes, images, snapshots, policies, security — plus a Help section with a guided setup, runbooks and this tour.',
+    body: 'Everything lives here: sandboxes, images, snapshots — plus a governance group (policies, security, logs & alerts) and a Help section with a guided setup, runbooks and this tour.',
   },
   {
     sel: '#dash-cards', title: 'Live stats',
@@ -2301,7 +2524,7 @@ function renderGuides(main) {
     h('h3', {}, 'What create-time-only means in practice'),
     h('ul', {},
       h('li', { html: 'There is no msb command to change a running sandbox\u2019s network policy. To change it, <strong>stop, remove, and recreate</strong> with the new policy.' }),
-      h('li', { html: 'Editing a policy in the Security view updates stored intent — <strong>recreate the sandbox to apply it</strong>. The sandbox drawer\u2019s security tab shows the effective policy of a running sandbox.' }),
+      h('li', { html: 'Editing a policy on the Policies page updates stored intent — <strong>recreate the sandbox to apply it</strong>. The Security section of a sandbox\u2019s overview tab shows the effective policy of a running sandbox.' }),
       h('li', { html: 'Raw-IP egress: the TCP connection may open, but no request data flows — HTTP(S)-style access to unlisted destinations is effectively blocked, though the boundary is DNS/SNI-based rather than IP-packet-based. Don\u2019t treat it as an IP firewall.' }),
     ),
 
@@ -2351,7 +2574,7 @@ function renderGuides(main) {
     h('h3', {}, 'What remains your responsibility'),
     h('ul', {},
       h('li', { html: 'The UI\u2019s API has <strong>no authentication</strong> — any local process can reach 127.0.0.1:4173. Keep the machine trusted, or don\u2019t expose the port.' }),
-      h('li', { html: 'Policy on sandboxes created <em>outside</em> this UI is whatever their creator set — check the drawer\u2019s security tab.' }),
+      h('li', { html: 'Policy on sandboxes created <em>outside</em> this UI is whatever their creator set — check the Security section of the sandbox overview tab.' }),
       h('li', { html: 'Host hygiene (Windows updates, hypervisor config, disk encryption) and guest-side secrets are yours — see sections 1 and 3 above.' }),
     ),
 
