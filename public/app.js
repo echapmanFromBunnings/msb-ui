@@ -509,17 +509,22 @@ function stopViewTimers() { if (viewTimer) { clearInterval(viewTimer); viewTimer
 
 function renderDashboard(main) {
   main.appendChild(viewHeader('Dashboard', 'overview of your microsandbox install',
-    h('button', { class: 'btn', onclick: () => { pollSandboxes(); pollImages(); pollSnapshots(); } }, icon('refresh'), 'Refresh'),
+    h('button', { class: 'btn', onclick: () => { pollSandboxes(); pollImages(); pollSnapshots(); loadDashExtras(true); } }, icon('refresh'), 'Refresh'),
     h('button', { class: 'btn primary', onclick: () => openCreateSlideOver() }, '+ New sandbox'),
   ));
 
+  // host health strip — cached server-side, refreshed only via the Refresh button
+  const hostStrip = h('div', { class: 'panel section', id: 'host-strip', style: 'padding:10px 14px' },
+    h('span', { class: 'faint small' }, 'Checking host…'));
+  main.appendChild(hostStrip);
+
   // stat cards
-  const cards = h('div', { class: 'card-grid section', id: 'dash-cards' });
+  const cards = h('div', { class: 'card-grid section dash-grid', id: 'dash-cards' });
   main.appendChild(cards);
   renderDashCards();
 
-  // aggregate charts + activity
-  const grid = h('div', { class: 'two-col section' });
+  // aggregate charts + recent activity
+  const grid = h('div', { class: 'two-col section dash-two' });
   const chartPanel = h('div', { class: 'panel' },
     h('div', { class: 'panel-title' }, 'Aggregate resource usage', h('span', { class: 'spacer' }), h('span', { class: 'faint small', id: 'dash-running' })),
     h('div', { class: 'small muted', style: 'margin-bottom:4px' }, 'CPU — total % across running sandboxes'),
@@ -529,18 +534,19 @@ function renderDashboard(main) {
     h('div', { class: 'faint small', style: 'margin-top:8px' }, 'Sampled every 5s while sandboxes run · rolling 10-minute window'),
   );
   const activityPanel = h('div', { class: 'panel' },
-    h('div', { class: 'panel-title' }, 'Activity', h('span', { class: 'spacer' }),
-      h('button', { class: 'btn ghost sm', onclick: () => { state.events = []; try { localStorage.removeItem('msbui.events'); } catch {} renderActivityFeed(); } }, 'Clear')),
+    h('div', { class: 'panel-title' }, 'Recent activity', h('span', { class: 'spacer' }),
+      h('button', { class: 'btn ghost sm', onclick: () => setView('logs') }, 'View all →')),
     h('div', { class: 'feed', id: 'activity-feed' }),
   );
   grid.appendChild(chartPanel);
   grid.appendChild(activityPanel);
   main.appendChild(grid);
-  renderActivityFeed();
+  renderRecentActivity();
 
-  // quick actions
+  // quick actions — jump links first, then pull/examples
   const qa = h('div', { class: 'panel section' },
     h('div', { class: 'panel-title' }, 'Quick actions'),
+    h('div', { class: 'flex wrap', id: 'dash-jump', style: 'margin-bottom:14px' }),
     h('div', { class: 'form-row' },
       h('div', { class: 'field' },
         h('label', {}, 'Pull an image'),
@@ -565,7 +571,50 @@ function renderDashboard(main) {
   main.appendChild(qa);
 
   renderAggCharts();
+  loadDashExtras(false);
   viewTimer = setInterval(renderDashCards, 5000);
+}
+
+// Host strip + audit-derived extras: fetched on mount (and by Refresh),
+// never on the 5s stat poll — /api/host is cached server-side and the
+// audit feed only needs to move when something happens.
+async function loadDashExtras(force) {
+  try {
+    const d = await api('/api/host' + (force ? '?force=1' : ''));
+    state.hostInfo = d;
+    renderHostStrip();
+  } catch (e) {
+    const el = $('#host-strip');
+    if (el) { el.innerHTML = ''; el.appendChild(h('span', { class: 'msg error' }, esc(e.message))); }
+  }
+  try {
+    const d = await api('/api/audit?limit=200');
+    state.auditEntries = d.entries || [];
+    renderRecentActivity();
+    renderDashCards();
+  } catch { /* audit is a nice-to-have on the dashboard */ }
+}
+
+function renderHostStrip() {
+  const el = $('#host-strip');
+  if (!el) return;
+  const d = state.hostInfo;
+  if (!d) return;
+  el.innerHTML = '';
+  const pill = (text, cls) => h('span', { class: 'pill ' + (cls || 'stopped') }, text);
+  const chips = [h('span', { class: 'faint small', style: 'margin-right:4px' }, 'Host')];
+  if (d.msb.installed) chips.push(pill(`msb ${d.msb.version}`, 'running'));
+  else chips.push(pill('msb not installed', 'crashed'));
+  const hyp = (d.doctor && d.doctor.checks || []).find((l) => /hypervisor/i.test(l));
+  if (hyp) chips.push(pill(hyp.replace(/^[✓✗•]\s*/, '').replace(/\s{2,}/g, ' '), /✓/.test(hyp) ? 'running' : 'crashed'));
+  if (d.doctor) chips.push(pill(d.doctor.ok === null ? 'doctor unavailable' : d.doctor.ok ? 'host ready' : 'doctor warnings', d.doctor.ok === true ? 'running' : d.doctor.ok === false ? 'warn' : 'stopped'));
+  chips.push(pill(`${d.host.platform} ${d.host.release} · ${d.host.arch}`));
+  chips.push(pill(`node ${d.host.node}`));
+  el.appendChild(h('div', { class: 'flex wrap' }, chips));
+  const warnLines = ((d.doctor && d.doctor.checks) || []).filter((l) => /^warn:/.test(l));
+  if (warnLines.length) {
+    el.appendChild(h('div', { class: 'faint small', style: 'margin-top:8px' }, warnLines.join('  ·  ')));
+  }
 }
 
 function renderDashCards() {
@@ -574,7 +623,8 @@ function renderDashCards() {
   const sbs = state.sandboxes;
   const running = sbs.filter(isRunning).length;
   const stopped = sbs.filter(isStopped).length;
-  const other = sbs.length - running - stopped;
+  const crashed = sbs.filter((sb) => /crash|error|fail/.test(String(sbStatus(sb) || '').toLowerCase())).length;
+  const other = sbs.length - running - stopped - crashed;
   const last = state.aggBuf[state.aggBuf.length - 1];
   const imgBytes = state.images.reduce((a, im) => a + (Number(pick(im, 'size_bytes')) || 0), 0);
   // dedupe image sizes by digest for a truer footprint
@@ -585,12 +635,28 @@ function renderDashCards() {
     if (dig) seen.add(dig);
     uniqueBytes += Number(pick(im, 'size_bytes')) || 0;
   }
+  const last24 = (state.auditEntries || []).filter((e) => Date.now() - new Date(e.ts).getTime() < 86400e3);
+  const alerts24 = last24.filter((e) => !e.ok || /blocked/i.test(e.action || '')).length;
   el.innerHTML = '';
-  el.appendChild(statCard('Sandboxes', sbs.length, `${running} running · ${stopped} stopped${other ? ` · ${other} other` : ''}`, () => setView('sandboxes')));
+  el.appendChild(statCard('Sandboxes', sbs.length, `${running} running · ${stopped} stopped${crashed ? ` · ${crashed} crashed` : other ? ` · ${other} other` : ''}`, () => setView('sandboxes')));
+  el.appendChild(statCard('Alerts (24h)', alerts24, 'failures & policy blocks', () => setView('logs')));
   el.appendChild(statCard('CPU (running)', last && last.cpu != null ? last.cpu.toFixed(0) + '%' : '—', 'total across sandboxes'));
   el.appendChild(statCard('Memory (running)', last && last.mem != null ? fmtBytes(last.mem) : '—', last && last.memLimit ? `of ${fmtBytes(last.memLimit)} allocated` : ''));
   el.appendChild(statCard('Images', state.images.length, `${fmtBytes(uniqueBytes)} on disk (deduped)`));
   el.appendChild(statCard('Snapshots', state.snapshots.length, `${state.snapshots.reduce((a, g) => a + (Number(pick(g, 'count')) || 0), 0)} checkpoints`));
+
+  // jump-button row — conditional Clean up when crashed/stuck sandboxes exist
+  const jump = $('#dash-jump');
+  if (jump) {
+    jump.innerHTML = '';
+    jump.appendChild(h('button', { class: 'btn sm', onclick: () => setView('policies') }, icon('policy'), 'Policies'));
+    jump.appendChild(h('button', { class: 'btn sm', onclick: () => setView('security') }, icon('security'), 'Security'));
+    jump.appendChild(h('button', { class: 'btn sm', onclick: () => setView('logs') }, icon('logs'), 'Logs & alerts'));
+    const dirty = sbs.filter(sbNeedsCleanup);
+    if (dirty.length) {
+      jump.appendChild(h('button', { class: 'btn sm danger', onclick: () => setView('sandboxes') }, icon('trash'), `Clean up crashed / stuck (${dirty.length})`));
+    }
+  }
 }
 
 function statCard(label, value, hint, onclick) {
@@ -622,18 +688,27 @@ function renderAggCharts() {
   }
 }
 
-function renderActivityFeed() {
+// Recent activity — last 8 audit entries (newest first) with result pills.
+// Replaces the old session-lifecycle feed: the audit log is the durable
+// superset (survives reloads, covers every view's actions).
+function renderRecentActivity() {
   const feed = $('#activity-feed');
   if (!feed) return;
   feed.innerHTML = '';
-  if (!state.events.length) {
-    feed.appendChild(h('div', { class: 'faint small', style: 'padding:12px 4px' }, 'No lifecycle activity observed yet. Events appear as sandboxes start, stop, crash or are removed.'));
+  const entries = (state.auditEntries || []).slice(0, 8);
+  if (!entries.length) {
+    feed.appendChild(h('div', { class: 'faint small', style: 'padding:12px 4px' }, 'No operations recorded yet. Creates, execs, pulls and policy changes will show up here.'));
     return;
   }
-  for (const ev of state.events.slice(0, 60)) {
-    feed.appendChild(h('div', { class: 'feed-item' },
-      h('span', { class: 'feed-time' }, timeHM(new Date(ev.ts))),
-      h('span', { class: 'feed-body', html: ev.text }),
+  for (const e of entries) {
+    const sev = entrySeverity(e);
+    feed.appendChild(h('div', { class: 'feed-item', title: esc(e.stderr || '') },
+      h('span', { class: 'feed-time' }, timeAgo(e.ts)),
+      h('span', { class: 'feed-body' },
+        h('span', { class: 'pill small ' + (sev === 'ok' ? 'running' : sev === 'blocked' ? 'danger' : 'crashed'), style: 'margin-right:6px' },
+          sev === 'blocked' ? 'blocked' : e.ok ? 'ok' : `exit ${e.exitCode ?? '?'}`),
+        h('span', { class: 'mono' }, esc(e.action)),
+      ),
     ));
   }
 }
@@ -2923,8 +2998,8 @@ const TOUR_STEPS = [
     body: 'Sandbox, image and snapshot counts update every few seconds. Click a card to jump to that view.',
   },
   {
-    sel: '#activity-feed', title: 'Activity feed',
-    body: 'Lifecycle transitions the UI observes (create/start/stop/remove) land here in real time, stored locally in your browser.',
+    sel: '#activity-feed', title: 'Recent activity',
+    body: 'Your latest operations — creates, execs, pulls, policy changes — with pass/blocked result pills. View all opens the full Logs & Alerts page.',
   },
   {
     sel: '.nav-sub', title: 'Help: get started, guides & FAQ',

@@ -11,6 +11,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const msb = require('./lib/msb');
 const audit = require('./lib/audit');
 const creds = require('./lib/creds');
@@ -180,6 +181,48 @@ function route(method, pattern, handler) {
 route('GET', /^\/api\/status$/, async (req, res) => {
   const p = await msb.probe();
   sendJson(res, 200, { installed: p.installed, version: p.version, binPath: p.binPath });
+});
+
+// GET /api/host — host health strip data (OS, msb version, doctor summary).
+// Cached for 10 minutes so dashboard polling never shells out per tick;
+// pass ?force=1 to refresh now.
+const HOST_CACHE_TTL = 10 * 60e3;
+let hostCache = null;
+route('GET', /^\/api\/host$/, async (req, res, m, url) => {
+  const force = url.searchParams.get('force') === '1';
+  if (!force && hostCache && Date.now() - hostCache.ts < HOST_CACHE_TTL) {
+    return sendJson(res, 200, hostCache.data);
+  }
+  const p = await msb.probe();
+  let doctor = null;
+  if (p.installed) {
+    try {
+      const d = await msb.runMsb(['doctor'], { timeoutMs: 20000 });
+      const out = `${d.stdout || ''}${d.stderr || ''}`.trim();
+      doctor = {
+        ok: d.code === 0,
+        // Keep just the signal lines (check marks, warns, hints) to stay small
+        checks: out.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^[✓✗•]|^warn:|^→/.test(l)).slice(0, 24),
+        exitCode: d.code,
+      };
+    } catch {
+      doctor = { ok: null, checks: [], exitCode: null };
+    }
+  }
+  const data = {
+    host: {
+      platform: process.platform,
+      release: os.release(),
+      arch: process.arch,
+      hostname: os.hostname(),
+      node: process.version,
+    },
+    msb: { installed: p.installed, version: p.version, binPath: p.binPath },
+    doctor,
+    cachedAt: new Date().toISOString(),
+  };
+  hostCache = { ts: Date.now(), data };
+  sendJson(res, 200, data);
 });
 
 // GET /api/sandboxes — list sandboxes

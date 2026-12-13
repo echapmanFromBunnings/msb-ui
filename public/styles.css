@@ -140,6 +140,20 @@ body {
    otherwise content-sized panels (e.g. chart canvases) ratchet wider on
    every render. See DECISIONS.md — "chart scrolls forever" fix. */
 .two-col > *, .grid-3 > * { min-width: 0; }
+
+/* Dashboard: fixed card columns keep the grid straight at every width
+   (auto-fill left an orphaned half row as the panel count grew) */
+.dash-grid { grid-template-columns: repeat(3, 1fr); }
+@media (min-width: 1500px) { .dash-grid { grid-template-columns: repeat(6, 1fr); } }
+@media (max-width: 760px) { .dash-grid { grid-template-columns: repeat(2, 1fr); } }
+/* Equal-height chart / activity panels on the dashboard */
+.dash-two { align-items: stretch; }
+.dash-two > .panel { display: flex; flex-direction: column; }
+.dash-two .feed { flex: 1; }
+/* Sibling-panel spacing is for stacked panels, not grid cells — it was
+   nudging the right-hand panel of every .two-col down by 12px */
+.two-col > .panel + .panel { margin-top: 0; }
+
 canvas { display: block; max-width: 100%; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--sp-3); }
 @media (max-width: 900px) { .grid-3 { grid-template-columns: 1fr; } }

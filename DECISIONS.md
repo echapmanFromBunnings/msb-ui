@@ -469,3 +469,23 @@ Many OTLP receivers require auth headers (`Authentication`, `api-key`, tenant ID
 - **Secret handling**: header VALUES are never written to audit.jsonl or error messages. The `update otel config` audit entry records only the key NAMES that were added/removed/changed. Verified: secret value absent from audit.jsonl after a config round-trip; captured collector request showed `api-key`/`x-tenant` arriving, and an attempted `\r\n` injection was neutralised to a single-line value.
 - **UI**: Telemetry view's export config gained a Custom request headers editor — key/value rows (values masked behind a show toggle), add/remove, hint explaining secret handling. Saving sends the full replacement map; blank-value rows remove headers.
 - Values do round-trip through GET /api/otel so the local UI can edit them — same loopback-only trust model as the rest of the config; the constraint enforced is logging/error leakage, not local display.
+
+## Dashboard cleanup pass (layout + useful info)
+
+User request: "clean the dashboard view up, straighten the boxes, add in other useful information."
+
+**Layout findings & fixes**
+- The shared `.card-grid` used `repeat(auto-fill, minmax(170px,1fr))`; as the dashboard accumulated 6 stats this left an orphaned half-row at common widths. Added a dashboard-specific `.dash-grid` with fixed columns: 6 across at >=1500px, 3x2 at normal widths, 2 across below 760px — the grid is straight at every width now.
+- Found a pre-existing misalignment affecting **every** two-col view: the global `.panel + .panel { margin-top }` spacing rule (meant for stacked panels) also applied to grid cells, nudging the right-hand panel down 12px. Fixed with `.two-col > .panel + .panel { margin-top: 0 }`.
+- Dashboard chart/activity columns now use `.dash-two` (`align-items: stretch` + flex-column panels) so the two panels are equal height; the `min-width: 0` chart discipline is untouched and canvas width was re-verified stable (463px across poll cycles — no ratchet).
+
+**Added**
+- **Host health strip**: new cached `GET /api/host` endpoint (server-side 10-min cache, `?force=1` on the Refresh button) returning OS/host info from `node:os` plus a filtered `msb doctor` summary (only checkmark/warn/hint lines, capped at 24). The dashboard fetches it once on mount and on Refresh — the 5s stat poll never shells out.
+- **Alerts (24h) stat card**: failures + policy blocks derived from the audit log (one fetch on mount/Refresh), links to Logs & Alerts.
+- **Recent activity feed** (right of the charts): last 8 audit entries with time-ago and ok/blocked/exit pills, "View all" opens Logs & Alerts.
+- **Quick jump row** in Quick actions: Policies / Security / Logs & alerts buttons, plus a conditional "Clean up crashed / stuck (N)" when the sandbox list needs hygiene.
+
+**Removed**
+- The old session-lifecycle "Activity" feed (in-browser localStorage events) was replaced by the audit-based feed — the audit log is the durable superset (survives reloads, covers every view's actions, includes failures). `pushEvent` call sites remain but nothing renders `state.events` anymore; the tour step copy was updated to match.
+
+Verified in-browser at 1006px main width: cards 3-up equal height, panels equal height/top, no horizontal overflow, all other views regression-checked, canvas stable under polling.
