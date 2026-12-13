@@ -420,6 +420,7 @@ const INSIGHT_VIEWS = [
   { id: 'telemetry', label: 'Telemetry', icon: 'pulse' },
   { id: 'usage', label: 'Usage & egress', icon: 'chart' },
   { id: 'quotas', label: 'Quotas', icon: 'chart' },
+  { id: 'reports', label: 'Reports', icon: 'chart' },
 ];
 
 // Help section: onboarding, runbooks, FAQ — grouped under one nav label.
@@ -493,6 +494,7 @@ function setView(view) {
   else if (view === 'telemetry') renderTelemetry(main);
   else if (view === 'usage') renderUsage(main);
   else if (view === 'quotas') renderQuotas(main);
+  else if (view === 'reports') renderReports(main);
   else if (view === 'getstarted') renderGetStarted(main);
   else if (view === 'guides') renderGuides(main);
   else if (view === 'agents') renderAgentDocs(main);
@@ -3943,6 +3945,186 @@ function renderGetStarted(main) {
 // ================================================================
 //  FAQ
 // ================================================================
+
+// ================================================================
+//  Reports view — 7-day digest from the audit log
+// ================================================================
+
+function computeReportDigest(entries) {
+  const now = Date.now();
+  const win = (entries || []).filter((e) => new Date(e.ts).getTime() >= now - 7 * 86400e3);
+  const total = win.length;
+  const blocked = win.filter((e) => /blocked/i.test(e.action || '')).length;
+  const failed = win.filter((e) => !e.ok && !/blocked/i.test(e.action || '')).length;
+  const sandboxes = new Set();
+  const byAction = new Map();
+  const perDay = [];
+  for (let i = 6; i >= 0; i--) {
+    const dayStart = new Date(now - i * 86400e3); dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(dayStart.getTime() + 86400e3);
+    const dayEntries = win.filter((e) => { const t = new Date(e.ts).getTime(); return t >= dayStart.getTime() && t < dayEnd.getTime(); });
+    perDay.push({ day: dayStart.toISOString().slice(0, 10), count: dayEntries.length, fail: dayEntries.filter((e) => !e.ok).length, blocked: dayEntries.filter((e) => /blocked/i.test(e.action || '')).length });
+  }
+  const perSandbox = new Map();
+  for (const e of win) {
+    const sb = entrySandbox(e);
+    if (sb) sandboxes.add(sb);
+    if (sb) {
+      const g = perSandbox.get(sb) || { count: 0, fail: 0, first: e.ts, last: e.ts };
+      g.count++; if (!e.ok) g.fail++;
+      if (new Date(e.ts) < new Date(g.first)) g.first = e.ts;
+      if (new Date(e.ts) > new Date(g.last)) g.last = e.ts;
+      perSandbox.set(sb, g);
+    }
+    // normalise action: keep CLI first token for CLI-style, full action for UI-style
+    const a = e.action || '(unknown)';
+    const key = /^(start|stop|rm|remove|exec|ps|inspect|metrics|create|snapshot|copy|pull|image|logs)(\b|$)/i.test(a)
+      ? a.split(/\s+/).slice(0, 2).join(' ')
+      : a;
+    const g = byAction.get(key) || { count: 0, fail: 0, blocked: 0 };
+    g.count++;
+    if (!e.ok) g.fail++;
+    if (/blocked/i.test(a)) g.blocked++;
+    byAction.set(key, g);
+  }
+  return {
+    total, blocked, failed,
+    sandboxes: [...sandboxes].sort(),
+    perDay,
+    topActions: [...byAction.entries()].sort((a, b) => b[1].count - a[1].count).slice(0, 10),
+    perSandbox: [...perSandbox.entries()].sort((a, b) => b[1].count - a[1].count),
+    usage: computeUsage(win, Infinity),
+  };
+}
+
+function renderReports(main) {
+  main.appendChild(viewHeader('Reports', '7-day digest derived from the audit log',
+    h('button', { class: 'btn', onclick: () => { pollAudit().then(() => renderReportsBody()); } }, icon('refresh'), 'Refresh'),
+    h('button', { class: 'btn', onclick: () => exportReport('csv'), title: 'Download the digest as CSV' }, 'Export CSV'),
+    h('button', { class: 'btn', onclick: () => exportReport('json'), title: 'Download the digest as JSON' }, 'Export JSON'),
+  ));
+  main.appendChild(h('div', { class: 'msg info small', style: 'margin-bottom:12px' },
+    'Everything here is derived from the audit trail over the last 7 days — nothing new is persisted. ' +
+    'Actions run directly with the msb CLI (outside this UI) are not in the audit log and cannot appear here.'));
+  main.appendChild(h('div', { id: 'reports-body' }));
+  renderReportsBody();
+  viewTimer = setInterval(() => { if ($('#reports-body')) renderReportsBody(); }, 15000);
+  pollAudit();
+}
+
+function exportReport(format) {
+  const d = state._reportDigest || computeReportDigest(state.auditEntries || []);
+  const stamp = new Date().toISOString().slice(0, 10);
+  if (format === 'json') {
+    downloadBlob(new Blob([JSON.stringify({ generatedAt: new Date().toISOString(), window: '7d', ...d }, null, 2)], { type: 'application/json' }), `msb-ui-report-${stamp}.json`);
+  } else {
+    const esc2 = (v) => { const s = String(v ?? ''); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const rows = [['section', 'key', 'metric', 'value']];
+    rows.push(['summary', 'window', 'days', '7']);
+    rows.push(['summary', 'operations', 'count', d.total]);
+    rows.push(['summary', 'failed', 'count', d.failed]);
+    rows.push(['summary', 'blocked', 'count', d.blocked]);
+    for (const [day, g] of d.perDay.map((x) => [x.day, x])) rows.push(['per_day', day, 'ops', g.count], ['per_day', day, 'failed', g.fail], ['per_day', day, 'blocked', g.blocked]);
+    for (const [act, g] of d.topActions) rows.push(['top_actions', act, 'count', g.count], ['top_actions', act, 'failed', g.fail], ['top_actions', act, 'blocked', g.blocked]);
+    for (const [sb, g] of d.perSandbox) rows.push(['per_sandbox', sb, 'ops', g.count]);
+    for (const [tool, t] of d.usage.topTools.slice(0, 10)) rows.push(['top_commands', tool, 'count', t.count]);
+    for (const [dom, g] of d.usage.topEgress.slice(0, 10)) rows.push(['top_egress', dom, 'count', g.count]);
+    const csv = '\ufeff' + rows.map((r) => r.map(esc2).join(',')).join('\r\n');
+    downloadBlob(new Blob([csv, ], { type: 'text/csv' }), `msb-ui-report-${stamp}.csv`);
+  }
+  toast(`Report exported (${format.toUpperCase()}).`, 'ok');
+}
+
+function renderReportsBody() {
+  const wrap = $('#reports-body');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const d = computeReportDigest(state.auditEntries || []);
+  state._reportDigest = d;
+
+  // headline stats
+  const stats = h('div', { class: 'stat-grid', style: 'margin-bottom:14px' },
+    statCard('Operations (7d)', d.total, 'audit entries in window'),
+    statCard('Failed', d.failed, 'non-blocked failures'),
+    statCard('Blocked', d.blocked, 'policy-blocked attempts'),
+    statCard('Sandboxes touched', d.sandboxes.length, d.sandboxes.slice(0, 3).join(', ') + (d.sandboxes.length > 3 ? '…' : '') || '—'),
+  );
+  wrap.appendChild(stats);
+
+  if (!d.total) {
+    wrap.appendChild(h('div', { class: 'empty' },
+      h('div', { class: 'big' }, '▤'),
+      'No audit activity in the last 7 days yet. Operate the UI (or check back after some sandboxes have run) and the digest will fill in.',
+    ));
+    return;
+  }
+
+  // per-day activity
+  const maxDay = Math.max(1, ...d.perDay.map((x) => x.count));
+  wrap.appendChild(h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Activity by day'),
+    h('table', { class: 'table' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Day'), h('th', {}, 'Ops'), h('th', {}, ''), h('th', {}, 'Failed'), h('th', {}, 'Blocked'))),
+      h('tbody', {}, d.perDay.map((x) => h('tr', {},
+        h('td', { class: 'mono small' }, x.day),
+        h('td', {}, String(x.count)),
+        h('td', {}, h('div', { style: 'max-width:220px;height:6px;background:var(--bg-3);border-radius:3px' },
+          h('div', { style: `height:6px;border-radius:3px;background:var(--accent);opacity:.7;width:${Math.max(2, Math.round((x.count / maxDay) * 100))}%` }))),
+        h('td', {}, x.fail ? h('span', { class: 'pill small warn' }, String(x.fail)) : h('span', { class: 'faint' }, '—')),
+        h('td', {}, x.blocked ? h('span', { class: 'pill small danger' }, String(x.blocked)) : h('span', { class: 'faint' }, '—')),
+      ))),
+    ),
+  ));
+
+  // top actions
+  wrap.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Top operations'),
+    h('table', { class: 'table' },
+      h('thead', {}, h('tr', {}, h('th', {}, '#'), h('th', {}, 'Action'), h('th', {}, 'Count'), h('th', {}, 'Failed'), h('th', {}, 'Blocked'))),
+      h('tbody', {}, d.topActions.map(([act, g], i) => h('tr', {},
+        h('td', { class: 'faint' }, String(i + 1)),
+        h('td', {}, h('span', { class: 'inline-code' }, esc(act))),
+        h('td', {}, String(g.count)),
+        h('td', {}, g.fail ? h('span', { class: 'pill small warn' }, String(g.fail)) : h('span', { class: 'faint' }, '—')),
+        h('td', {}, g.blocked ? h('span', { class: 'pill small danger' }, String(g.blocked)) : h('span', { class: 'faint' }, '—')),
+      ))),
+    ),
+  ));
+
+  // sandbox activity spans (estimate, honestly labelled)
+  wrap.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Sandbox activity (7d)'),
+    h('div', { class: 'small muted', style: 'margin-bottom:10px' },
+      'Spans are observed activity windows from the audit log — a lower bound, not true lifetimes. msb keeps no restart history, so time a sandbox spent untouched by this UI is invisible here.'),
+    d.perSandbox.length
+      ? h('table', { class: 'table' },
+          h('thead', {}, h('tr', {}, h('th', {}, 'Sandbox'), h('th', {}, 'Ops'), h('th', {}, 'First seen'), h('th', {}, 'Last seen'), h('th', {}, 'Observed span'))),
+          h('tbody', {}, d.perSandbox.map(([sb, g]) => h('tr', {},
+            h('td', {}, h('span', { class: 'mono' }, esc(sb))),
+            h('td', {}, String(g.count)),
+            h('td', { class: 'small muted' }, timeAgo(g.first)),
+            h('td', { class: 'small muted' }, timeAgo(g.last)),
+            h('td', { class: 'small muted' }, fmtDuration(Math.max(0, (new Date(g.last) - new Date(g.first)) / 1000)) || '—'),
+          ))),
+        )
+      : h('div', { class: 'empty-state' }, 'No sandbox-attributable operations in this window.'),
+  ));
+
+  // top commands + egress (compact, links to full views)
+  const cmdRows = d.usage.topTools.slice(0, 5);
+  const egrRows = d.usage.topEgress.slice(0, 5);
+  wrap.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Highlights'),
+    h('p', { html: `<a href="#" onclick="event.preventDefault();setView('usage')">Usage &amp; egress</a> has the full drill-down. ` },
+      cmdRows.length ? `Top command this week: ${IC2}${esc(cmdRows[0][0])}${CI2} (${cmdRows[0][1].count} runs).` : 'No console commands this week.',
+      ' ',
+      egrRows.length ? `${d.blocked} blocked attempt${d.blocked === 1 ? '' : 's'}; top signal: ${IC2}${esc(egrRows[0][0])}${CI2}.` : 'No blocked or network-failed attempts.',
+    ),
+  ));
+}
+
+const IC2 = '<span class="inline-code">';
+const CI2 = '</span>';
 
 function renderAgentDocs(main) {
   main.appendChild(viewHeader('Agents & CLI', 'what coding agents can drive — and what is UI-only'));

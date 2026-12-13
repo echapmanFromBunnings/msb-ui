@@ -692,3 +692,11 @@ can never take the server down at boot.
   - A governance-bypass caveat: raw `msb` usage skips UI-layer enforcement (auditing, policy bindings); native egress still applies because it is enforced in the microVM stack at create time.
   - The local REST API (`http://127.0.0.1:4173/api/...`) is documented as the audited automation surface, with its loopback-only/unauthenticated warning.
 - Linked from Get started → More help. Verified in browser.
+
+## Reports view (weekly usage digest)
+
+- New **Insights → Reports** view: a 7-day digest derived entirely from the audit log (no new persistence), matching the Usage & egress data-source discipline.
+- Contents: headline stat cards (operations / failed / blocked / sandboxes touched), **activity by day** (7 rows with bars + fail/blocked pills), **top operations** (normalised action names, top 10), **sandbox activity** (per-sandbox op counts with first/last seen and observed span — explicitly labelled a lower-bound estimate, since msb keeps no restart history), and **highlights** (top command + top blocked-domain signal, linking to Usage & egress for drill-down).
+- **Export CSV / JSON** of the digest (section/key/metric/value CSV rows; structured JSON), client-side via the existing `downloadBlob` helper.
+- Reuses `computeUsage` for top commands/egress rather than duplicating logic. 15s re-render while the view is open; audit poll on entry.
+- Verified in browser: digest computed (138 entries, 7 day rows), all four panels render, JSON export produces a blob.
