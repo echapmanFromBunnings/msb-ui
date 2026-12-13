@@ -597,3 +597,15 @@ blocked:24h, failed:24h, resources:<name>:mem|cpu), dedupes against a
 last-notified map (30-min cooldown, cleared conditions forgotten), and fires
 `new Notification()` only for new keys while the page is visible. Opt-in via
 localStorage — no permission prompt unless the user clicks the toggle.
+## Audit log export — JSON & CSV (gap round 2, item 2)
+
+Logs & Alerts gains **Export CSV** / **Export JSON** buttons that download the
+audit rows matching the CURRENTLY APPLIED filters (text, action, result, time
+window) — so "what I'm looking at" is exactly what lands in the file.
+Client-side generation (Blob + object-URL download), no new persistence and no
+server changes. Columns: time, action, result (ok / failed (exit N) / blocked),
+sandbox, detail (args + first-300-char stderr summary), duration_ms. CSV is
+RFC-quoted with a UTF-8 BOM so Excel opens it cleanly. Sandbox attribution is
+best-effort: known sandbox names, "… in &lt;name&gt;" action suffixes, then the
+second token of CLI-style actions — never invented. Exports are NOT capped at
+the 300-row display limit.

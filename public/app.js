@@ -2020,6 +2020,57 @@ async function deriveResourceAlerts() {
   return out;
 }
 
+// Best-effort sandbox attribution for audit exports: match against known
+// sandbox names, then "… in <name>" action suffixes, then the second token of
+// CLI-style actions. Never invents a name.
+function entrySandbox(e) {
+  const hay = `${e.action || ''} ${(e.args || []).join(' ')}`;
+  for (const n of (state.sandboxes || []).map(sbName)) if (n && hay.includes(n)) return n;
+  const m = /\bin\s+([\w.-]+)\s*$/i.exec(e.action || '');
+  if (m) return m[1];
+  const a = e.args || [];
+  if (a.length > 1 && /^(start|stop|rm|ps|inspect|metrics|exec|snapshot|copy)$/.test(a[0])) {
+    return String(a[1]).split(':')[0].trim();
+  }
+  return '';
+}
+
+function exportAuditRows() {
+  return filteredEntries().map((e) => ({
+    time: e.ts,
+    action: e.action || '',
+    result: /blocked/i.test(e.action || '') ? 'blocked' : e.ok ? 'ok' : `failed (exit ${e.exitCode ?? '?'})`,
+    sandbox: entrySandbox(e),
+    detail: [((e.args || []).join(' ')), e.stderr ? String(e.stderr).replace(/\s+/g, ' ').trim() : '']
+      .filter(Boolean).join(' | ').slice(0, 800),
+    duration_ms: e.durationMs ?? '',
+  }));
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = h('a', { href: url, download: filename });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function exportAudit(format) {
+  const rows = exportAuditRows();
+  if (!rows.length) { toast('Nothing to export — the current filters match no entries.'); return; }
+  const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '-');
+  if (format === 'json') {
+    downloadBlob(new Blob([JSON.stringify(rows, null, 2)], { type: 'application/json' }), `msb-ui-audit-${stamp}.json`);
+  } else {
+    const esc2 = (v) => { const s = String(v ?? ''); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const header = 'time,action,result,sandbox,detail,duration_ms';
+    const csv = '\ufeff' + [header, ...rows.map((r) => ['time', 'action', 'result', 'sandbox', 'detail', 'duration_ms'].map((k) => esc2(r[k])).join(','))].join('\r\n');
+    downloadBlob(new Blob([csv], { type: 'text/csv' }), `msb-ui-audit-${stamp}.csv`);
+  }
+  toast(`Exported ${rows.length} audit ${rows.length === 1 ? 'entry' : 'entries'} (${format.toUpperCase()}), filters applied.`, 'ok');
+}
+
 function renderLogs(main) {
   main.appendChild(viewHeader('Logs & Alerts', 'audit trail & derived alerts',
     h('button', {
@@ -2027,6 +2078,8 @@ function renderLogs(main) {
       onclick: toggleBrowserAlerts,
       title: browserAlertsEnabled() ? 'Desktop notifications are on — click to turn off' : 'Get a desktop notification when a new alert appears (this page open)',
     }, icon('logs'), browserAlertsEnabled() ? 'Desktop alerts: on' : 'Desktop alerts: off'),
+    h('button', { class: 'btn', onclick: () => exportAudit('csv'), title: 'Download the filtered audit rows as CSV' }, 'Export CSV'),
+    h('button', { class: 'btn', onclick: () => exportAudit('json'), title: 'Download the filtered audit rows as JSON' }, 'Export JSON'),
     h('button', { class: 'btn', onclick: () => { pollAudit(); pollSandboxes().then(renderLogsAlerts); } }, icon('refresh'), 'Refresh'),
   ));
 
