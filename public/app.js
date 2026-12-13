@@ -651,6 +651,33 @@ function renderSandboxes(main) {
   renderSandboxTable();
 }
 
+// Sandboxes that crashed or got stuck in a transient (creating/starting)
+// state — surfaced with a Clean up affordance instead of hiding in the list.
+function sbNeedsCleanup(sb) {
+  const s = String(sbStatus(sb) || '').toLowerCase();
+  return /crash|error|fail/.test(s) || /creat|pend|pull|init/.test(s);
+}
+
+async function cleanupStaleSandboxes(list) {
+  let ok = 0, failed = 0;
+  for (const sb of list) {
+    const name = sbName(sb);
+    try {
+      // Crashed/stuck sandboxes aren't running, so plain rm works; force
+      // covers the rare case where the status is stale and it is actually up.
+      await api(`/api/sandboxes/${encodeURIComponent(name)}/remove`, { method: 'POST', body: {} }).catch(async () => {
+        await api(`/api/sandboxes/${encodeURIComponent(name)}/remove`, { method: 'POST', body: { force: true } });
+      });
+      ok++;
+    } catch (e) {
+      failed++;
+      toast(`Could not remove ${name}: ${e.message}`, 'error', 8000);
+    }
+  }
+  toast(failed ? `Cleaned up ${ok}, ${failed} failed` : `Removed ${ok} crashed/stuck sandbox${ok === 1 ? '' : 'es'}`, failed ? 'warn' : 'ok');
+  pollSandboxes();
+}
+
 function renderSandboxTable() {
   const wrap = $('#sb-table-wrap');
   if (!wrap) return;
@@ -661,6 +688,22 @@ function renderSandboxTable() {
       'No sandboxes yet. Create one to get started — it boots a hardware-virtualized microVM on this host.',
     ));
     return;
+  }
+  const stale = state.sandboxes.filter(sbNeedsCleanup);
+  if (stale.length) {
+    const cleanupBtn = h('button', {
+      class: 'btn sm danger',
+      onclick: (e) => {
+        const btn = e.target.closest('button');
+        confirmAction(btn, `Remove ${stale.length} and free the host?`, () => cleanupStaleSandboxes(stale));
+      },
+    }, icon('trash'), ' Clean up');
+    wrap.appendChild(h('div', { class: 'alert warn' },
+      h('div', { class: 'alert-head' },
+        `${stale.length} sandbox${stale.length === 1 ? '' : 'es'} need${stale.length === 1 ? 's' : ''} attention: ${stale.map((sb) => `${sbName(sb)} (${sbStatus(sb)})`).map(esc).join(', ')}`),
+      h('div', { class: 'alert-detail' }, 'Crashed or stuck sandboxes hold host resources without doing anything. Clean up removes them — recreate from an image or snapshot whenever you need one.'),
+      h('div', { style: 'margin-top:8px' }, cleanupBtn),
+    ));
   }
   const table = h('table', { class: 'table' });
   table.appendChild(h('thead', {}, h('tr', {},
@@ -1234,6 +1277,16 @@ async function createSnapshot() {
   }
 }
 
+// The `msb snap remove` Windows bug (os error 145/5) is an upstream CLI
+// issue — surface the exact workaround instead of a bare CLI error.
+function snapDeleteErrMsg(e) {
+  const msg = e && e.message ? e.message : String(e);
+  if (/os error (145|5)\b/i.test(msg)) {
+    return msg + ' — known msb CLI bug on Windows. Workaround: remove checkpoints individually (each --checkpoint), or delete the leftover group directory under the microsandbox data dir; `msb snap list` recovers cleanly.';
+  }
+  return msg;
+}
+
 function renderSnapshotsList() {
   const list = $('#snap-list');
   if (!list) return;
@@ -1265,7 +1318,7 @@ function renderSnapshotsList() {
                 await api(`/api/snapshots/${encodeURIComponent(name)}?all=1`, { method: 'DELETE' });
                 toast(`Removed group ${name}`, 'ok');
                 pollSnapshots();
-              } catch (err) { toast(err.message, 'error', 8000); }
+              } catch (err) { toast(snapDeleteErrMsg(err), 'error', 10000); }
             });
           },
         }, 'Remove all'),
@@ -1344,7 +1397,7 @@ function renderCheckpoints(group, data) {
                 await api(`/api/snapshots/${encodeURIComponent(group)}?checkpoint=${encodeURIComponent(String(id))}`, { method: 'DELETE' });
                 delete state.snapCheckpoints[group];
                 pollSnapshots();
-              } catch (err) { toast(err.message, 'error', 9000); }
+              } catch (err) { toast(snapDeleteErrMsg(err), 'error', 10000); }
             });
           },
         }, icon('trash')),

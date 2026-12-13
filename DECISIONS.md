@@ -360,3 +360,31 @@ horizontal overflow anywhere.
 input; policy tool rules still block `cat`/`echo` on the
 strict-policy sandbox (403 with clear message); exit line + elapsed +
 stderr styling correct; unknown-sandbox escalation intact.
+---
+
+## Crash/stale sandbox hygiene + snapshot-delete workaround surfacing (item 2)
+
+**What changed** (public/app.js):
+
+- **Clean up banner** on the Sandboxes view: any sandbox whose status
+  reads as crashed/errored, or stuck in a transient state
+  (creating/pending/pulling/initializing), is listed in a warning alert
+  above the table with a two-step **Clean up** button that removes each
+  one (plain `remove` first; falls back to force remove if the CLI
+  still considers it running). Per-sandbox failures toast individually;
+  an end-of-run summary toast reports successes/failures. Running and
+  cleanly-stopped sandboxes are never flagged — stopped sandboxes are a
+  normal state, not hygiene problems.
+- **Snapshot delete Windows bug surfaced properly**: `msb snap remove`
+  failures whose message contains `os error 145` / `os error 5` now
+  append the exact workaround text (remove checkpoints individually via
+  `--checkpoint`, or delete the leftover group directory under the
+  microsandbox data dir; `msb snap list` recovers cleanly) to the
+  error toast instead of showing the bare CLI error. Applies to both
+  remove-all-groups and per-checkpoint removal.
+
+**Notes:** the previously-flagged `msb-c189630d` sandbox no longer
+exists on this host, so cleanup was verified with an injected crashed
+entry (banner, confirm flow, per-item error toast all exercised
+against the live API). No new persistence; detection is purely derived
+from `msb ls` statuses.
