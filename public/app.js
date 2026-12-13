@@ -1477,9 +1477,13 @@ function renderCheckpoints(group, data) {
         h('button', {
           class: 'btn sm',
           onclick: async () => {
+            const dest = restoreName.value.trim();
+            if (!dest) { toast('Enter a name for the restored sandbox first', 'error'); return; }
+            // Restore this exact checkpoint (group:member ref), not the group head.
+            const ref = cpName ? `${group}:${cpName}` : String(id ?? group);
             try {
-              await api('/api/snapshots/restore', { method: 'POST', body: { snapshot: group, name: restoreName.value.trim() } });
-              toast(`Restored ${group} → ${restoreName.value.trim()}`, 'ok');
+              await api('/api/snapshots/restore', { method: 'POST', body: { snapshot: ref, name: dest } });
+              toast(`Restored ${ref} → ${dest}`, 'ok');
               pollSandboxes();
             } catch (e) { toast(e.message, 'error', 9000); }
           },
@@ -1502,7 +1506,7 @@ function renderCheckpoints(group, data) {
   }
   table.appendChild(tbody);
   wrap.appendChild(table);
-  wrap.appendChild(h('div', { class: 'form-hint' }, `Restore boots a new sandbox from group ${group} (latest checkpoint unless a specific --checkpoint is selected by the CLI).`));
+  wrap.appendChild(h('div', { class: 'form-hint' }, `Restore boots a new detached sandbox from this exact checkpoint (${group}:<name>). Use the Snapshots view's Restore with a group name for the head checkpoint.`));
   return wrap;
 }
 

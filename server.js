@@ -799,7 +799,10 @@ route('GET', /^\/api\/snapshots$/, async (req, res) => {
 route('POST', /^\/api\/snapshots\/restore$/, async (req, res) => {
   const body = await readBody(req).catch((e) => ({ __error: e.message }));
   if (body.__error) return fail(res, 400, body.__error);
-  if (!body.snapshot || !validName(body.snapshot)) return fail(res, 400, 'Valid "snapshot" is required');
+  // Accepts a group name, a member reference (group:checkpoint), or a snapshot ID.
+  if (!body.snapshot || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}(:[A-Za-z0-9][A-Za-z0-9._-]{0,62})?$/.test(body.snapshot)) {
+    return fail(res, 400, 'Valid "snapshot" (group, group:checkpoint, or snapshot ID) is required');
+  }
   if (!body.name || !validName(body.name)) return fail(res, 400, 'Valid destination "name" is required');
   const r = await run('restore snapshot', ['snap', 'restore', body.snapshot, '--name', body.name], {
     timeoutMs: 300000,
