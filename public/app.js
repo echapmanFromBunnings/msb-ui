@@ -4632,7 +4632,98 @@ openDrawer = function (name, tab) {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     $('#slideover').classList.add('hidden');
+    const kbd = $('#kbd-overlay');
+    if (kbd) kbd.remove();
     if (state.drawer) closeDrawerWrap();
+    gPending = false;
+  }
+});
+
+// ================================================================
+//  Keyboard shortcuts: "/" focus filter, "g then <key>" jumps, "?" overlay
+// ================================================================
+
+let gPending = false;
+let gTimer = null;
+
+const G_JUMPS = {
+  d: 'dashboard', s: 'sandboxes', i: 'images', n: 'snapshots', j: 'jobs',
+  p: 'policies', l: 'logs', t: 'telemetry', u: 'usage', q: 'quotas', r: 'reports',
+};
+
+function typingInField(e) {
+  const t = e.target;
+  if (!t) return false;
+  const tag = t.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable;
+}
+
+function showKbdOverlay() {
+  if ($('#kbd-overlay')) return;
+  const rows = [
+    ['/', 'focus the filter/search box on this view'],
+    ['g then d', 'Dashboard'],
+    ['g then s', 'Sandboxes'],
+    ['g then i', 'Images'],
+    ['g then n', 'Snapshots'],
+    ['g then j', 'Jobs'],
+    ['g then p', 'Policies'],
+    ['g then l', 'Logs & Alerts'],
+    ['g then t', 'Telemetry'],
+    ['g then u', 'Usage & egress'],
+    ['g then q', 'Quotas'],
+    ['g then r', 'Reports'],
+    ['?', 'this overlay'],
+    ['Esc', 'close overlays / drawer'],
+  ];
+  const overlay = h('div', {
+    class: 'kbd-overlay', id: 'kbd-overlay',
+    onclick: (e) => { if (e.target === overlay) overlay.remove(); },
+  },
+    h('div', { class: 'kbd-panel' },
+      h('div', { class: 'panel-title' }, 'Keyboard shortcuts', h('span', { class: 'spacer' }),
+        h('button', { class: 'btn sm', onclick: () => overlay.remove() }, 'Close')),
+      h('table', { class: 'table' },
+        h('tbody', {}, rows.map(([k, desc]) => h('tr', {},
+          h('td', { style: 'width:110px' }, h('span', { class: 'kbd-key' }, k)),
+          h('td', { class: 'small muted' }, desc),
+        ))),
+      ),
+      h('div', { class: 'small faint', style: 'margin-top:8px' }, 'Shortcuts are ignored while typing in inputs, textareas, or selects.'),
+    ),
+  );
+  document.body.appendChild(overlay);
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (typingInField(e)) return;
+
+  if (e.key === '?') { e.preventDefault(); showKbdOverlay(); return; }
+
+  if (e.key === '/') {
+    e.preventDefault();
+    const candidates = [
+      ...document.querySelectorAll('#main input.input:not([type="number"]):not([disabled])'),
+      ...document.querySelectorAll('#main textarea.input:not([disabled])'),
+    ];
+    const visible = candidates.find((el) => el.offsetParent !== null);
+    if (visible) { visible.focus(); visible.select?.(); }
+    else toast('No filter or search box on this view.', 'info');
+    return;
+  }
+
+  if (gPending && G_JUMPS[e.key]) {
+    e.preventDefault();
+    gPending = false;
+    clearTimeout(gTimer);
+    setView(G_JUMPS[e.key]);
+    return;
+  }
+  if (e.key === 'g') {
+    gPending = true;
+    clearTimeout(gTimer);
+    gTimer = setTimeout(() => { gPending = false; }, 1200);
   }
 });
 

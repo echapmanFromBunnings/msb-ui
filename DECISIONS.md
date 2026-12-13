@@ -700,3 +700,10 @@ can never take the server down at boot.
 - **Export CSV / JSON** of the digest (section/key/metric/value CSV rows; structured JSON), client-side via the existing `downloadBlob` helper.
 - Reuses `computeUsage` for top commands/egress rather than duplicating logic. 15s re-render while the view is open; audit poll on entry.
 - Verified in browser: digest computed (138 entries, 7 day rows), all four panels render, JSON export produces a blob.
+
+## Keyboard shortcuts
+
+- `/` focuses the first visible filter/search input on the active view (Logs' filter, Jobs' form fields, etc.); toasts when a view has none.
+- `g`-prefixed jumps: `d` Dashboard, `s` Sandboxes, `i` Images, `n` Snapshots, `j` Jobs, `p` Policies, `l` Logs & Alerts, `t` Telemetry, `u` Usage & egress, `q` Quotas, `r` Reports. 1.2s window between `g` and the target key.
+- `?` opens a shortcuts overlay (themed panel, Esc / click-outside / Close to dismiss); Esc also clears a pending `g` and closes slideover/drawer as before.
+- No hijacking while typing: the handler ignores events from inputs, textareas, selects, contenteditable, and any ctrl/meta/alt combination — verified in browser (filter focus, jump sequence, overlay, typing guard).
