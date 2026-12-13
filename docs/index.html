@@ -104,6 +104,9 @@
   .sec-card p b { color: var(--text); }
   .sec-card code, .honesty .mono { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-3); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
 
+  .fig { margin: 28px auto 0; max-width: 880px; text-align: center; }
+  .fig img { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-1); }
+  .fig figcaption { margin-top: 10px; font-size: 12.5px; color: var(--text-muted); }
   .honesty { margin-top: 20px; border: 1px solid var(--border); border-left: 3px solid var(--yellow); background: var(--bg-1); border-radius: 8px; padding: 16px 20px; font-size: 13.5px; color: var(--text-muted); }
   .honesty b { color: var(--text); }
 
@@ -270,6 +273,10 @@
         <p>A built-in runbook: credentials in sandboxes, egress policy, lifecycle hygiene and the security posture — no wiki-hopping required.</p>
       </div>
     </div>
+    <figure class="fig">
+      <img src="assets/architecture.svg" alt="Architecture diagram — browser talks to a zero-dependency Node server on localhost, which shells out to the msb CLI; each sandbox runs in its own hardware-virtualized microVM">
+      <figcaption>How it fits together — one localhost server shelling out to the <span class="mono">msb</span> CLI, with every sandbox in its own microVM.</figcaption>
+    </figure>
   </div>
 </section>
 
@@ -296,6 +303,14 @@
         <p>Passwords never touch argv, logs, the audit stream, or the guest. Used at pull time only.</p>
       </div>
     </div>
+    <figure class="fig">
+      <img src="assets/lifecycle.svg" alt="Sandbox lifecycle diagram — created, running, stopped, removed — showing where network policy and resource limits are enforced at creation time">
+      <figcaption>Sandbox lifecycle — egress and resource policy are native at <b>create time</b>; the tool allow-list is enforced through the console.</figcaption>
+    </figure>
+    <figure class="fig">
+      <img src="assets/credentials.svg" alt="Credentials flow — registry password stored in the OS keyring, injected only into msb registry login over stdin, never into the sandbox guest">
+      <figcaption>Credential flow — the host keyring is the only home for registry secrets; the guest never sees them.</figcaption>
+    </figure>
     <div class="honesty">
       <b>The audit log</b> records every mutating CLI call made through the UI — with
       secret-looking arguments redacted. It doesn't cover <span class="mono">msb</span>
@@ -310,7 +325,7 @@
   <div class="wrap">
     <div class="sec-label">Quick start</div>
     <h2 class="sec">One command. Nothing to install.</h2>
-    <p class="sec-sub">Requires Windows, the <a href="https://github.com/superradcompany/microsandbox">microsandbox CLI</a>, and Node.js ≥ 18.
+    <p class="sec-sub">Requires Windows, the <a href="https://github.com/superradcompany/microsandbox">microsandbox CLI</a>, and Node.js ≥ 22 (LTS).
       The server uses only Node built-ins — there is no <span class="mono">npm install</span> step, by design.</p>
     <div class="term" style="max-width:620px">
       <div class="term-bar">

@@ -204,3 +204,54 @@ post-save re-render) now call `setView('policies')` instead of
 **Verified live:** three consecutive Refresh clicks on Policies left exactly
 one view header; Images refresh spot-checked likewise; page-level duplication
 eliminated. Committed and pushed to main.
+
+## UI review pass (2026-12-13)
+
+Full-designer review of every page (Dashboard, Sandboxes + drawer tabs,
+Images, Snapshots, Security, Policies, Help/Get started/Guides/FAQ) plus a
+docs-visuals pass.
+
+**Method note:** programmatic DOM audit was used instead of screenshots —
+the review model has no image input, so each view was audited via injected
+JS (overflow scan: elements wider than their container, contrast probes,
+interaction checks). This caught layout bugs precisely and is repeatable.
+
+**Findings fixed (commit 684a45b):**
+- Images view table overflowed its panel with no scroll container — added
+  `.panel:has(.table) { overflow-x: auto }` plus a `.table-scroll` wrapper
+  so wide tables scroll inside the panel instead of breaking layout.
+- No visible keyboard focus styling — added a global `:focus-visible`
+  accent outline (accessibility).
+- `--text-faint` (#59636e) failed comfortable contrast on #0d1117 —
+  bumped to #6b7581.
+- Added `prefers-reduced-motion` support (transitions/animations gated).
+
+Re-audited all views + drawer tabs after the fixes: zero horizontal
+overflow anywhere.
+
+**Docs visuals (this section's commit):** four hand-authored inline-SVG
+diagrams in `docs/assets/` (mirrored to `public/assets/` for in-app use),
+all in the app's dark theme palette, zero external deps:
+- `architecture.svg` — browser → Node server → msb CLI → WHP microVM cells,
+  with data/ and OS-keyring stores. Used in README Architecture, Pages
+  features section, and Guides §4.
+- `lifecycle.svg` — Created/Running/Stopped/Removed with snapshot/fork
+  branch and the create-time policy-enforcement box. Used in README
+  Security notes, Pages security section, and Guides §3.
+- `credentials.svg` — host-keyring-only credential flow with an explicitly
+  blocked path to the guest. Used in README Security notes, Pages security
+  section, and Guides §1.
+- `hero.svg` — stylized dashboard mock; used in the README hero.
+
+SVG roots carry explicit width/height + viewBox so GitHub's README
+renderer and the Pages page size them correctly. Pages landing
+(`docs/index.html`) references them with relative `assets/…` paths (ships
+in the same folder — still no external network dependencies) and got a
+`.fig` figure style; the in-app Guides render them via `.guide-fig`.
+Also fixed a stale "Node.js ≥ 18" mention in the Pages quick start
+(→ ≥ 22 LTS, matching package.json).
+
+**Verified:** all four SVGs parse as well-formed XML; `/assets/*.svg`
+serve 200 `image/svg+xml` from the server; Guides page shows all three
+figures at correct aspect ratios; `docs/index.html` figures load via
+file:// with relative paths.

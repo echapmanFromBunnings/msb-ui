@@ -14,6 +14,8 @@ bound to `127.0.0.1`.
 
 **[Landing page](docs/index.html)** · **[Decisions log](DECISIONS.md)** · Built & verified against **msb 0.8.5**
 
+![msb-ui dashboard at a glance — sandboxes, live metrics, policies, and audit in one dark console](docs/assets/hero.svg)
+
 </div>
 
 ---
@@ -69,6 +71,8 @@ browser), `-SkipServer` (checks + alias only).
 
 ## Architecture
 
+![msb-ui architecture — browser, zero-dependency Node server, msb CLI, and isolated microVM sandboxes](docs/assets/architecture.svg)
+
 ```mermaid
 flowchart LR
     subgraph browser [Browser · vanilla JS]
@@ -102,6 +106,8 @@ flowchart LR
 
 ## Security notes
 
+![Lifecycle and where policies are enforced — egress and resource limits are native at create time; the tool allow-list is enforced through the UI](docs/assets/lifecycle.svg)
+
 - **Isolation comes from microsandbox, not this UI.** Each sandbox is a
   hardware-virtualized microVM with its own kernel. msb-ui adds visibility and
   convenience — it is not a security perimeter.
@@ -113,6 +119,8 @@ flowchart LR
 - **Registry credentials live on the host** in Windows Credential Manager, used only at
   pull time, sent over stdin. They never enter the guest, argv, logs, or the audit
   stream (which redacts secret-looking arguments anyway).
+
+![Credentials flow — stored host-side in the OS keyring, injected only into `msb registry login` over stdin, never into the guest](docs/assets/credentials.svg)
 - **The audit log** records every mutating CLI call made through this UI. It does not
   cover `msb` used directly in a terminal, and it is not tamper-proof — it lives on the
   same host as everything else.

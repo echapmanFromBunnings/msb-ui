@@ -2258,6 +2258,7 @@ function renderGuides(main) {
   main.appendChild(h('div', { class: 'panel section guide-section', id: 'guide-credentials' },
     h('h2', {}, '1 · Using credentials with sandboxes'),
     h('p', { html: `<strong>The model:</strong> registry credentials live on the <strong>host</strong> in the OS credential store — Windows Credential Manager on Windows, <strong>macOS Keychain</strong> on a Mac — written via ${IC}msb registry login${ci}. They are used <strong>only at pull time</strong> by the msb CLI when it fetches an image. They are <strong>never</strong> passed into the sandbox guest — not as environment variables, not on the command line, not through this UI.` }),
+    h('figure', { class: 'guide-fig', html: '<img src="assets/credentials.svg" alt="Credentials flow — registry password stored in the OS keyring, injected only into msb registry login over stdin, never into the sandbox guest"><figcaption>The credential flow: host-side keyring in, guest-side access out.</figcaption>' }),
 
     h('div', { class: 'callout info', html: `<strong>On macOS:</strong> microsandbox runs on <strong>Apple Silicon</strong> via Hypervisor.framework (no feature toggle; Intel Macs aren\u2019t supported). The credential flow is identical — ${IC}msb registry login --password-stdin${ci} stores the secret in the Keychain, and msb-ui additionally keeps a reference copy under the ${IC}msb-ui${ci} Keychain service. Secret values are never displayed or logged.` }),
 
@@ -2311,6 +2312,7 @@ function renderGuides(main) {
   // ---- 3. lifecycle hygiene ----
   main.appendChild(h('div', { class: 'panel section guide-section', id: 'guide-lifecycle' },
     h('h2', {}, '3 · Sandbox lifecycle hygiene'),
+    h('figure', { class: 'guide-fig', html: '<img src="assets/lifecycle.svg" alt="Sandbox lifecycle diagram — created, running, stopped, removed — with snapshot and fork branches and where policy is enforced"><figcaption>Lifecycle at a glance — egress and resource policy are fixed at creation.</figcaption>' }),
 
     h('h3', {}, 'Idle-stop on this host'),
     h('p', { html: 'Sandboxes here idle-stop quickly (~60s without activity). A sandbox you walked away from is probably <strong>Stopped</strong> — start it again before snapshotting or forking, both of which need a live runtime.' }),
@@ -2338,6 +2340,7 @@ function renderGuides(main) {
 
     h('h3', {}, 'Isolation model'),
     h('p', { html: 'Each sandbox is a <strong>hardware-virtualized microVM</strong> (Windows Hypervisor Platform) with its own kernel. Escaping one requires breaking the hypervisor — a much higher bar than container isolation. This is the right substrate for untrusted workloads.' }),
+    h('figure', { class: 'guide-fig', html: '<img src="assets/architecture.svg" alt="Architecture diagram — browser, zero-dependency Node server on localhost, msb CLI, and isolated microVM sandboxes"><figcaption>Where the UI sits: one localhost server in front of the CLI — not inside the isolation boundary.</figcaption>' }),
 
     h('h3', {}, 'What the audit log covers'),
     h('ul', {},

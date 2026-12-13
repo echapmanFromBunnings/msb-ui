@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="500" viewBox="0 0 900 500" font-family="system-ui,'Segoe UI',sans-serif">
+  <defs>
+    <linearGradient id="hhex" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6e8efb" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#6e8efb" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6e8efb" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#6e8efb" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- window -->
+  <rect x="10" y="10" width="880" height="480" rx="16" fill="#0d1117" stroke="#2b3440" stroke-width="1.5"/>
+  <rect x="10" y="10" width="880" height="40" rx="16" fill="#12171e"/>
+  <circle cx="38" cy="30" r="6" fill="#f85149"/><circle cx="58" cy="30" r="6" fill="#d29922"/><circle cx="78" cy="30" r="6" fill="#3fb950"/>
+  <rect x="330" y="18" width="240" height="24" rx="12" fill="#0d1117" stroke="#2b3440"/>
+  <text x="450" y="34" text-anchor="middle" fill="#6b7581" font-size="11.5" font-family="ui-monospace,Consolas,monospace">127.0.0.1:4173 — msb-ui</text>
+
+  <!-- sidebar -->
+  <rect x="10" y="50" width="170" height="440" fill="#12171e"/>
+  <g transform="translate(30,72)">
+    <path d="M14 0 26 7v14L14 28 2 21V7z" fill="url(#hhex)" stroke="#8da2fb" stroke-width="2" stroke-linejoin="round"/>
+    <rect x="9.5" y="9.5" width="9" height="9" rx="2.5" fill="#8da2fb"/>
+    <text x="36" y="14" fill="#e6edf3" font-size="14" font-weight="700">msb-ui</text>
+    <text x="36" y="27" fill="#6b7581" font-size="9.5">microsandbox console</text>
+  </g>
+  <g font-size="12" fill="#8b949e">
+    <rect x="22" y="120" width="146" height="30" rx="7" fill="#1d242f"/>
+    <text x="40" y="139" fill="#e6edf3">◧ Dashboard</text>
+    <text x="40" y="175">▤ Sandboxes</text>
+    <text x="40" y="205">▣ Images</text>
+    <text x="40" y="235">◷ Snapshots</text>
+    <text x="40" y="265">⛨ Security</text>
+    <text x="40" y="295">⚖ Policies</text>
+    <text x="40" y="325">? Help</text>
+  </g>
+
+  <!-- stat cards -->
+  <g font-family="ui-monospace,Consolas,monospace">
+    <rect x="200" y="70" width="150" height="74" rx="10" fill="#12171e" stroke="#2b3440"/>
+    <text x="214" y="92" fill="#8b949e" font-size="10" font-family="system-ui">RUNNING</text>
+    <text x="214" y="122" fill="#3fb950" font-size="24" font-weight="700">3</text>
+    <rect x="366" y="70" width="150" height="74" rx="10" fill="#12171e" stroke="#2b3440"/>
+    <text x="380" y="92" fill="#8b949e" font-size="10" font-family="system-ui">CPU TOTAL</text>
+    <text x="380" y="122" fill="#e6edf3" font-size="24" font-weight="700">12.4%</text>
+    <rect x="532" y="70" width="150" height="74" rx="10" fill="#12171e" stroke="#2b3440"/>
+    <text x="546" y="92" fill="#8b949e" font-size="10" font-family="system-ui">MEMORY</text>
+    <text x="546" y="122" fill="#e6edf3" font-size="24" font-weight="700">412 MB</text>
+    <rect x="698" y="70" width="150" height="74" rx="10" fill="#12171e" stroke="#2b3440"/>
+    <text x="712" y="92" fill="#8b949e" font-size="10" font-family="system-ui">AUDITED CALLS</text>
+    <text x="712" y="122" fill="#8da2fb" font-size="24" font-weight="700">1,204</text>
+  </g>
+
+  <!-- chart panel -->
+  <rect x="200" y="164" width="482" height="180" rx="10" fill="#12171e" stroke="#2b3440"/>
+  <text x="216" y="188" fill="#8b949e" font-size="11.5">Aggregate CPU — rolling window</text>
+  <g stroke="#2b3440" stroke-width="1">
+    <line x1="216" y1="220" x2="666" y2="220"/><line x1="216" y1="260" x2="666" y2="260"/><line x1="216" y1="300" x2="666" y2="300"/>
+  </g>
+  <path d="M216 310 L256 296 296 302 336 278 376 284 416 258 456 268 496 244 536 252 576 232 616 240 656 226 656 330 216 330 Z" fill="url(#spark)"/>
+  <path d="M216 310 L256 296 296 302 336 278 376 284 416 258 456 268 496 244 536 252 576 232 616 240 656 226" fill="none" stroke="#8da2fb" stroke-width="2"/>
+
+  <!-- policy panel -->
+  <rect x="698" y="164" width="150" height="180" rx="10" fill="#12171e" stroke="#2b3440"/>
+  <text x="712" y="188" fill="#8b949e" font-size="11.5">Policy</text>
+  <g font-size="10.5">
+    <rect x="710" y="200" width="126" height="26" rx="6" fill="#171d26" stroke="#2b3440"/>
+    <text x="720" y="217" fill="#3fb950">● egress locked</text>
+    <rect x="710" y="232" width="126" height="26" rx="6" fill="#171d26" stroke="#2b3440"/>
+    <text x="720" y="249" fill="#3fb950">● 1 vCPU · 512 MB</text>
+    <rect x="710" y="264" width="126" height="26" rx="6" fill="#171d26" stroke="#2b3440"/>
+    <text x="720" y="281" fill="#d29922">◔ tool list on</text>
+    <text x="712" y="316" fill="#6b7581" font-size="9.5" font-family="system-ui">enforcement labeled</text>
+    <text x="712" y="330" fill="#6b7581" font-size="9.5" font-family="system-ui">per rule — honestly</text>
+  </g>
+
+  <!-- sandbox rows -->
+  <rect x="200" y="360" width="648" height="112" rx="10" fill="#12171e" stroke="#2b3440"/>
+  <g font-size="11.5">
+    <text x="216" y="386" fill="#e6edf3" font-family="ui-monospace,Consolas,monospace">msb-c189630d</text>
+    <text x="380" y="386" fill="#8b949e">ubuntu</text>
+    <rect x="470" y="373" width="76" height="20" rx="10" fill="rgba(63,185,80,.12)" stroke="#3fb950" stroke-opacity=".4"/><circle cx="482" cy="383" r="3" fill="#3fb950"/><text x="492" y="387" fill="#3fb950" font-size="10">Running</text>
+    <text x="580" y="386" fill="#6b7581">8% · 96 MB</text>
+    <text x="216" y="416" fill="#e6edf3" font-family="ui-monospace,Consolas,monospace">msb-4bd0e76a</text>
+    <text x="380" y="416" fill="#8b949e">alpine</text>
+    <rect x="470" y="403" width="76" height="20" rx="10" fill="rgba(210,153,34,.12)" stroke="#d29922" stroke-opacity=".4"/><circle cx="482" cy="413" r="3" fill="#d29922"/><text x="492" y="417" fill="#d29922" font-size="10">Stopped</text>
+    <text x="580" y="416" fill="#6b7581">— · —</text>
+    <text x="216" y="446" fill="#e6edf3" font-family="ui-monospace,Consolas,monospace">msb-9f21ab04</text>
+    <text x="380" y="446" fill="#8b949e">python</text>
+    <rect x="470" y="433" width="76" height="20" rx="10" fill="rgba(63,185,80,.12)" stroke="#3fb950" stroke-opacity=".4"/><circle cx="482" cy="443" r="3" fill="#3fb950"/><text x="492" y="447" fill="#3fb950" font-size="10">Running</text>
+    <text x="580" y="446" fill="#6b7581">4% · 141 MB</text>
+    <text x="700" y="446" fill="#8da2fb" font-size="10.5">⛨ hardened</text>
+  </g>
+</svg>
