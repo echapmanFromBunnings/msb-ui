@@ -4099,7 +4099,7 @@ function computeReportDigest(entries) {
     const dayStart = new Date(now - i * 86400e3); dayStart.setHours(0, 0, 0, 0);
     const dayEnd = new Date(dayStart.getTime() + 86400e3);
     const dayEntries = win.filter((e) => { const t = new Date(e.ts).getTime(); return t >= dayStart.getTime() && t < dayEnd.getTime(); });
-    perDay.push({ day: dayStart.toISOString().slice(0, 10), count: dayEntries.length, fail: dayEntries.filter((e) => !e.ok).length, blocked: dayEntries.filter((e) => /blocked/i.test(e.action || '')).length });
+    perDay.push({ day: dayStart.toISOString().slice(0, 10), count: dayEntries.length, fail: dayEntries.filter((e) => !e.ok && !/blocked/i.test(e.action || '')).length, blocked: dayEntries.filter((e) => /blocked/i.test(e.action || '')).length });
   }
   const perSandbox = new Map();
   for (const e of win) {
@@ -4119,7 +4119,7 @@ function computeReportDigest(entries) {
       : a;
     const g = byAction.get(key) || { count: 0, fail: 0, blocked: 0 };
     g.count++;
-    if (!e.ok) g.fail++;
+    if (!e.ok && !/blocked/i.test(a)) g.fail++;
     if (/blocked/i.test(a)) g.blocked++;
     byAction.set(key, g);
   }
@@ -4179,7 +4179,7 @@ function renderReportsBody() {
   state._reportDigest = d;
 
   // headline stats
-  const stats = h('div', { class: 'stat-grid', style: 'margin-bottom:14px' },
+  const stats = h('div', { class: 'card-grid', style: 'margin-bottom:14px' },
     statCard('Operations (7d)', d.total, 'audit entries in window'),
     statCard('Failed', d.failed, 'non-blocked failures'),
     statCard('Blocked', d.blocked, 'policy-blocked attempts'),
@@ -4212,8 +4212,9 @@ function renderReportsBody() {
     ),
   ));
 
-  // top actions
-  wrap.appendChild(h('div', { class: 'panel section' },
+  // top actions + sandbox activity side by side (collapses to one column < 1100px)
+  const twoCol = h('div', { class: 'two-col dash-two section' });
+  twoCol.appendChild(h('div', { class: 'panel section' },
     h('div', { class: 'panel-title' }, 'Top operations'),
     h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, h('th', {}, '#'), h('th', {}, 'Action'), h('th', {}, 'Count'), h('th', {}, 'Failed'), h('th', {}, 'Blocked'))),
@@ -4228,7 +4229,7 @@ function renderReportsBody() {
   ));
 
   // sandbox activity spans (estimate, honestly labelled)
-  wrap.appendChild(h('div', { class: 'panel section' },
+  twoCol.appendChild(h('div', { class: 'panel section' },
     h('div', { class: 'panel-title' }, 'Sandbox activity (7d)'),
     h('div', { class: 'small muted', style: 'margin-bottom:10px' },
       'Spans are observed activity windows from the audit log — a lower bound, not true lifetimes. msb keeps no restart history, so time a sandbox spent untouched by this UI is invisible here.'),
@@ -4245,6 +4246,7 @@ function renderReportsBody() {
         )
       : h('div', { class: 'empty-state' }, 'No sandbox-attributable operations in this window.'),
   ));
+  wrap.appendChild(twoCol);
 
   // top commands + egress (compact, links to full views)
   const cmdRows = d.usage.topTools.slice(0, 5);

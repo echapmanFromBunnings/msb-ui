@@ -722,3 +722,10 @@ can never take the server down at boot.
 - `POST /api/state-backup/restore` allow-lists filenames (rejects path traversal and unknown files), requires plain JSON objects, recomputes `nextRun` for restored schedules so they don't fire a catch-up storm, and audit-logs both directions.
 - UI: "State backup & restore" panel at the bottom of the Telemetry view — Download backup (with include-audit checkbox), Restore from file with marker validation (`msbUiBackup: 1`) and a confirm dialog.
 - Verified: export contents + audit logging, restore round-trip, traversal rejection (`../evil.json` → 400), shape rejection, and the in-browser panel/download path.
+
+## Reports view review (user: "looks a little odd")
+
+- Root cause: the headline stats used a `stat-grid` class that does not exist in styles.css — the four cards stacked full-width in a column. Switched to the real `card-grid` (auto-fill), so all four now sit on one row.
+- "Top operations" and "Sandbox activity" now sit side by side in a `.two-col .dash-two` grid (equal-height panels, collapses to one column below 1100px) — matches the dashboard discipline and removes the long scroll.
+- Number consistency: per-day and per-action "Failed" counts included policy-blocked failures while the headline "Failed" card explicitly says "non-blocked failures". Both now exclude blocked ops, so the table columns reconcile with the card.
+- Verified in browser: card row geometry, equal-height panels, and an exact reconciliation of one day's ops/fail/blocked (28/2/1) against raw audit data; digest total (144) matches the raw 7-day window. Light mode needs no overrides — the view is all CSS custom properties.
