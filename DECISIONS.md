@@ -561,3 +561,39 @@ Most of this already existed (capture from Snapshots view + drawer, restore, rem
   and dirty state, the incoming commit list, and an "Update now" button that
   only appears when an update is possible and the tree is clean. No auto-check
   on page load — the user asks for it.
+## Alert delivery: webhook + browser notifications (item 1 of gap round 2)
+
+**What:** optional server-side alert delivery (webhook) and client-side desktop
+notifications (Notification API), plus per-type toggles for crashed sandboxes,
+blocked-operation spikes and resource pressure.
+
+**Server (lib/alerts.js, new):** evaluates conditions every 60s — but the timer
+only runs while a webhook is enabled, so a stock install does no extra work.
+Conditions mirror the Logs & Alerts panel (crashed from `msb ls`, blocked >=5 in
+1h and failed ops from the audit log, resource pressure from per-sandbox
+`msb metrics`). Dedupe is key-based with a 30-minute re-alert cooldown and
+clear-then-refire semantics (data/alerts-state.json). Webhook payload:
+`{source, ts, severity, alerts:[{key,severity,type,title,detail}]}` posted with
+the configured custom headers (same validation/hygiene as lib/otel.js: HTTP token
+names, CR/LF stripped, caps 20 headers / 64 name / 512 value).
+
+**Secrets:** the webhook URL and header values are secrets — never written to
+audit.jsonl, status output or error messages. The audit entry records only
+enable/disable, "url changed", and header NAMES. `POST /api/alerts/test`
+delivers a synthetic alert for verification. Verified end-to-end against a local
+capture receiver: custom headers arrived, JSON body arrived, no secret leaked
+into the audit trail.
+
+**Decision — GET returns URL/header values to the browser:** follows the existing
+lib/otel.js pattern (the 127.0.0.1 browser owns this local data), keeps the
+config form editable. The never-log constraint applies to audit/errors/status,
+which is where it's enforced.
+
+**Client:** "Alert delivery (webhook)" panel in Telemetry (enable, URL, type
+toggles, header editor, test button, status). Browser notifications are a
+"Desktop alerts" toggle on Logs & Alerts; when enabled + permission granted, a
+60s checker derives the same alerts client-side (keys: crashed:<name>,
+blocked:24h, failed:24h, resources:<name>:mem|cpu), dedupes against a
+last-notified map (30-min cooldown, cleared conditions forgotten), and fires
+`new Notification()` only for new keys while the page is visible. Opt-in via
+localStorage — no permission prompt unless the user clicks the toggle.

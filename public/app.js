@@ -1844,9 +1844,9 @@ function renderAuditTable() {
   }
 }
 
-function renderLogsAlerts() {
-  const wrap = $('#alerts-wrap');
-  if (!wrap) return;
+// Sync alert sources (crashed sandboxes, blocked/failed audit entries).
+// Shared by the Logs & Alerts panel and checkBrowserAlerts().
+function collectAuditAlerts() {
   const alerts = [];
 
   // crashed / errored sandboxes
@@ -1856,6 +1856,7 @@ function renderLogsAlerts() {
       alerts.push({
         sev: 'danger', title: `Sandbox "${sbName(sb)}" is ${st}`,
         detail: `Image ${sbImage(sb) || '?'}. Inspect it for the failure, then stop/remove and recreate.`, time: null,
+        key: `crashed:${sbName(sb)}`,
         filter: { q: sbName(sb) },
       });
     }
@@ -1872,6 +1873,7 @@ function renderLogsAlerts() {
       title: `${blocked.length} blocked operation${blocked.length > 1 ? 's' : ''} in the last 24 h`,
       detail: 'A policy denied one or more actions (egress or tool allow-list). Latest: ' + blocked[0].action + ((blocked[0].args || []).length ? ' — ' + blocked[0].args.join(' ') : ''),
       time: blocked[0].ts,
+      key: 'blocked:24h',
       filter: { q: 'blocked', window: '24h' },
     });
   }
@@ -1886,9 +1888,58 @@ function renderLogsAlerts() {
       title: `${failed.length} failed operation${failed.length > 1 ? 's' : ''} in the last 24 h`,
       detail: `Latest: ${latest.action}${errLine}`,
       time: latest.ts,
+      key: 'failed:24h',
       filter: { result: 'failed', window: '24h' },
     });
   }
+  return alerts;
+}
+
+// ------- browser notifications (client-side delivery, mirrors server alerts.js)
+const BR_ALERTS_KEY = 'msb-ui-browser-alerts';
+function browserAlertsEnabled() { try { return localStorage.getItem(BR_ALERTS_KEY) === 'on'; } catch { return false; } }
+function setBrowserAlerts(on) { try { localStorage.setItem(BR_ALERTS_KEY, on ? 'on' : 'off'); } catch { } }
+let browserAlertsLast = {}; // key -> last-notified ts; conditions that clear are forgotten
+let browserAlertsBusy = false;
+
+async function checkBrowserAlerts() {
+  if (browserAlertsBusy) return;
+  if (!browserAlertsEnabled()) return;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  if (document.hidden) return;
+  browserAlertsBusy = true;
+  try {
+    const now = Date.now();
+    const alerts = collectAuditAlerts().concat(await deriveResourceAlerts());
+    const current = new Set(alerts.map((a) => a.key));
+    for (const k of Object.keys(browserAlertsLast)) if (!current.has(k)) delete browserAlertsLast[k];
+    for (const a of alerts) {
+      const last = browserAlertsLast[a.key];
+      if (last && now - last < 30 * 60e3) continue; // same condition: don't re-notify for 30 min
+      browserAlertsLast[a.key] = now;
+      try { new Notification(a.title, { body: a.detail || '', tag: a.key }); } catch { /* unsupported */ }
+    }
+  } finally {
+    browserAlertsBusy = false;
+  }
+}
+
+async function toggleBrowserAlerts() {
+  if (browserAlertsEnabled()) { setBrowserAlerts(false); toast('Browser notifications turned off.'); renderLogs(); return; }
+  if (!('Notification' in window)) { toast('This browser does not support notifications.'); return; }
+  let perm = Notification.permission;
+  if (perm !== 'granted') perm = await Notification.requestPermission();
+  if (perm !== 'granted') { toast('Notification permission was not granted — no alerts will appear.'); return; }
+  setBrowserAlerts(true);
+  toast('Browser notifications on — new alerts will pop up while this page is open.');
+  renderLogs();
+  checkBrowserAlerts();
+}
+
+function renderLogsAlerts() {
+  const wrap = $('#alerts-wrap');
+  if (!wrap) return;
+  const alerts = collectAuditAlerts();
 
   wrap.innerHTML = '';
   if (!alerts.length) {
@@ -1911,12 +1962,34 @@ function renderLogsAlerts() {
       ));
     }
   }
-  deriveResourceAlerts(wrap);
+  deriveResourceAlerts().then((res) => {
+    if (!wrap.isConnected) return;
+    for (const a of res) wrap.appendChild(alertRow(a));
+  });
 }
 
-// resource-pressure alerts: live check on running sandboxes only
-async function deriveResourceAlerts(wrap) {
+/** Shared alert row markup (audit-derived alerts and resource alerts). */
+function alertRow(a) {
+  return h('div', {
+    class: `alert ${a.sev}`,
+    style: 'cursor:pointer',
+    title: 'Show the matching audit rows',
+    onclick: () => openLogs(a.filter),
+  },
+    h('div', { class: 'alert-head' },
+      h('span', { class: `pill ${a.sev === 'danger' ? 'danger' : 'warn'}` }, a.sev === 'danger' ? 'critical' : 'warning'),
+      h('strong', {}, a.title),
+      a.time ? h('span', { class: 'faint small', style: 'margin-left:auto' }, timeAgo(new Date(a.time))) : null,
+    ),
+    h('div', { class: 'alert-detail' }, a.detail),
+  );
+}
+
+// resource-pressure alerts: live check on running sandboxes only.
+// Returns keyed alert objects — also consumed by checkBrowserAlerts().
+async function deriveResourceAlerts() {
   const running = (state.sandboxes || []).filter(isRunning).slice(0, 6);
+  const out = [];
   for (const sb of running) {
     try {
       const m = await api(`/api/sandboxes/${encodeURIComponent(sbName(sb))}/metrics`);
@@ -1924,34 +1997,36 @@ async function deriveResourceAlerts(wrap) {
       const lim = Number(m.memory_limit_bytes) || 0;
       const cpu = Number(m.cpu_percent) || 0;
       if (lim > 0 && mem / lim >= 0.8) {
-        wrap.appendChild(h('div', {
-          class: 'alert warn', style: 'cursor:pointer', title: 'Show the matching audit rows',
-          onclick: () => openLogs({ q: sbName(sb) }),
-        },
-          h('div', { class: 'alert-head' },
-            h('span', { class: 'pill warn' }, 'warning'),
-            h('strong', {}, `"${sbName(sb)}" is at ${Math.round((mem / lim) * 100)}% of its memory limit`),
-          ),
-          h('div', { class: 'alert-detail' }, `${(mem / 1048576).toFixed(0)} MiB of ${(lim / 1048576).toFixed(0)} MiB. Workloads may OOM — consider a policy with a higher memory allowance.`),
-        ));
+        out.push({
+          sev: 'warn',
+          title: `"${sbName(sb)}" is at ${Math.round((mem / lim) * 100)}% of its memory limit`,
+          detail: `${(mem / 1048576).toFixed(0)} MiB of ${(lim / 1048576).toFixed(0)} MiB. Workloads may OOM — consider a policy with a higher memory allowance.`,
+          time: null,
+          key: `resources:${sbName(sb)}:mem`,
+          filter: { q: sbName(sb) },
+        });
       } else if (cpu >= 90) {
-        wrap.appendChild(h('div', {
-          class: 'alert warn', style: 'cursor:pointer', title: 'Show the matching audit rows',
-          onclick: () => openLogs({ q: sbName(sb) }),
-        },
-          h('div', { class: 'alert-head' },
-            h('span', { class: 'pill warn' }, 'warning'),
-            h('strong', {}, `"${sbName(sb)}" CPU at ${cpu}%`),
-          ),
-          h('div', { class: 'alert-detail' }, 'Sustained high CPU — check what is running inside the guest.'),
-        ));
+        out.push({
+          sev: 'warn',
+          title: `"${sbName(sb)}" CPU at ${cpu}%`,
+          detail: 'Sustained high CPU — check what is running inside the guest.',
+          time: null,
+          key: `resources:${sbName(sb)}:cpu`,
+          filter: { q: sbName(sb) },
+        });
       }
     } catch { /* metrics unavailable — skip */ }
   }
+  return out;
 }
 
 function renderLogs(main) {
   main.appendChild(viewHeader('Logs & Alerts', 'audit trail & derived alerts',
+    h('button', {
+      class: 'btn' + (browserAlertsEnabled() ? ' primary' : ''),
+      onclick: toggleBrowserAlerts,
+      title: browserAlertsEnabled() ? 'Desktop notifications are on — click to turn off' : 'Get a desktop notification when a new alert appears (this page open)',
+    }, icon('logs'), browserAlertsEnabled() ? 'Desktop alerts: on' : 'Desktop alerts: off'),
     h('button', { class: 'btn', onclick: () => { pollAudit(); pollSandboxes().then(renderLogsAlerts); } }, icon('refresh'), 'Refresh'),
   ));
 
@@ -2775,6 +2850,151 @@ function renderTelemetry(main) {
 
   renderStatus();
 
+  // --- alert delivery panel (optional webhook + per-type toggles) ---
+  const alertPanel = h('div', { class: 'panel section' });
+  main.appendChild(alertPanel);
+  main.appendChild(h('div', { class: 'callout info section', html:
+    '<strong>Alerts with teeth:</strong> the server evaluates alert conditions (crashed sandboxes, blocked-operation spikes, ' +
+    'resource pressure) every 60 seconds — but only runs the webhook cycle when a webhook is configured. ' +
+    'Conditions are deduplicated: the same condition re-alerts at most every 30 minutes, and clears are forgotten so a recurrence re-fires. ' +
+    'The webhook URL and header values are secrets: they live in <span class="inline-code">data/alerts.json</span> and are never written to the audit log or error messages. ' +
+    'Separately, the <em>Logs &amp; Alerts</em> page offers desktop notifications via the browser Notification API — that one is opt-in per browser and independent of this webhook.' }));
+
+  async function loadAlertPanel() {
+    let ac = null;
+    let aStatus = null;
+    try {
+      const r = await api('/api/alerts-config');
+      ac = r.config; aStatus = r.status;
+    } catch (e) {
+      alertPanel.innerHTML = '';
+      alertPanel.appendChild(h('div', { class: 'callout warn', html: `Could not load alert delivery config: ${esc(e.message)}` }));
+      return;
+    }
+
+    function renderAlertForm() {
+      alertPanel.innerHTML = '';
+      alertPanel.appendChild(h('div', { class: 'panel-title' }, 'Alert delivery (webhook)'));
+      const enabledCb = h('input', { type: 'checkbox', checked: ac.webhook.enabled });
+      const urlInput = h('input', { class: 'input mono', value: ac.webhook.url, placeholder: 'https://hooks.example.com/alerts' });
+      const crashedCb = h('input', { type: 'checkbox', checked: ac.types.crashed });
+      const blockedCb = h('input', { type: 'checkbox', checked: ac.types.blocked });
+      const resourcesCb = h('input', { type: 'checkbox', checked: ac.types.resources });
+      const saveBtn = h('button', { class: 'btn primary' }, 'Save');
+      const testBtn = h('button', { class: 'btn' }, 'Send test alert');
+      const testOut = h('span', { class: 'form-hint' });
+
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true;
+        try {
+          const headers = {};
+          for (const row of headerRows) {
+            const k = row.key.trim();
+            if (!k) continue;
+            headers[k] = row.val.trim();
+          }
+          const r = await api('/api/alerts-config', {
+            method: 'PUT',
+            body: {
+              webhook: { enabled: enabledCb.checked, url: urlInput.value.trim(), headers },
+              types: { crashed: crashedCb.checked, blocked: blockedCb.checked, resources: resourcesCb.checked },
+            },
+          });
+          ac = r.config; aStatus = r.status;
+          headerRows = Object.entries(ac.webhook.headers || {}).map(([k, v]) => ({ key: k, val: v }));
+          toast('Alert delivery config saved', 'ok');
+          renderAlertForm();
+        } catch (e) {
+          toast(e.message, 'error');
+        } finally {
+          saveBtn.disabled = false;
+        }
+      };
+      testBtn.onclick = async () => {
+        testBtn.disabled = true;
+        testOut.textContent = 'Delivering test alert…';
+        try {
+          const r = await api('/api/alerts/test', { method: 'POST' });
+          if (r.ok) { testOut.textContent = 'Test alert delivered.'; toast('Test alert delivered', 'ok'); }
+          else { testOut.textContent = `Delivery failed: ${r.error || 'unknown error'}`; toast('Test delivery failed — check the webhook URL and that the receiver is listening', 'error', 7000); }
+          aStatus = (await api('/api/alerts-config')).status;
+          renderAlertStatus();
+        } catch (e) {
+          testOut.textContent = `Delivery failed: ${e.message}`;
+        } finally {
+          testBtn.disabled = false;
+        }
+      };
+
+      alertPanel.appendChild(h('div', { class: 'form-row' },
+        h('div', { class: 'field' },
+          h('label', {}, enabledCb, ' Enable webhook delivery'),
+          h('span', { class: 'form-hint' }, 'Off by default — the 60s cycle only runs while enabled')),
+        h('div', { class: 'field' }, h('label', {}, 'Webhook URL'), urlInput,
+          h('span', { class: 'form-hint' }, 'POSTed as JSON: { source, ts, alerts: [{ key, severity, type, title, detail }] }'))));
+      alertPanel.appendChild(h('div', { class: 'form-row' },
+        h('div', { class: 'field' }, h('label', { class: 'small', style: 'font-weight:600' }, 'Alert types'),
+          h('div', { class: 'flex', style: 'flex-direction:column;gap:6px;margin-top:6px' },
+            h('label', { class: 'small' }, crashedCb, ' Crashed sandboxes'),
+            h('label', { class: 'small' }, blockedCb, ' Blocked-operation spike (\u22655 in 1 h)'),
+            h('label', { class: 'small' }, resourcesCb, ' Resource pressure (memory \u226580% or CPU \u226590%)')))));
+
+      // header rows — same secret handling as the OTel editor
+      let headerRows = Object.entries(ac.webhook.headers || {}).map(([k, v]) => ({ key: k, val: v }));
+      const showHeadersCb = h('input', { type: 'checkbox' });
+      const headerList = h('div', {});
+      function renderHeaderRows() {
+        headerList.innerHTML = '';
+        if (!headerRows.length) {
+          headerList.appendChild(h('div', { class: 'form-hint' }, 'No custom headers configured.'));
+        }
+        for (const row of headerRows) {
+          const keyIn = h('input', { class: 'input mono', value: row.key, placeholder: 'Header name (e.g. Authorization)', style: 'flex:2;min-width:120px', oninput: (ev) => { row.key = ev.target.value; } });
+          const valIn = h('input', { class: 'input mono', type: showHeadersCb.checked ? 'text' : 'password', value: row.val, placeholder: 'value', style: 'flex:3;min-width:160px', oninput: (ev) => { row.val = ev.target.value; } });
+          const rmBtn = h('button', { class: 'btn ghost sm', title: 'Remove header' }, 'Remove');
+          rmBtn.onclick = () => { headerRows = headerRows.filter((r) => r !== row); renderHeaderRows(); };
+          headerList.appendChild(h('div', { class: 'flex', style: 'margin-bottom:6px' }, keyIn, valIn, rmBtn));
+        }
+      }
+      showHeadersCb.onchange = renderHeaderRows;
+      const addHeaderBtn = h('button', { class: 'btn ghost sm' }, '+ Add header');
+      addHeaderBtn.onclick = () => { headerRows.push({ key: '', val: '' }); renderHeaderRows(); };
+      renderHeaderRows();
+      alertPanel.appendChild(h('div', { class: 'section' },
+        h('div', { class: 'flex', style: 'justify-content:space-between;margin-bottom:6px' },
+          h('label', { class: 'small', style: 'font-weight:600' }, 'Custom request headers'),
+          h('div', { class: 'flex' },
+            h('label', { class: 'small muted', style: 'display:flex;align-items:center;gap:4px' }, showHeadersCb, 'show'),
+            addHeaderBtn)),
+        headerList,
+        h('span', { class: 'form-hint' },
+          'Sent on every webhook POST \u2014 for receivers that require auth / api-key / tenant headers. ' +
+          'Values are stored locally and are never written to the audit log or error messages; a blank value removes that header.')));
+
+      alertPanel.appendChild(h('div', { class: 'form-row' }, saveBtn, testBtn, testOut));
+
+      const statusWrap = h('div', { class: 'section' });
+      alertPanel.appendChild(statusWrap);
+      function renderAlertStatus() {
+        statusWrap.innerHTML = '';
+        if (!aStatus) return;
+        statusWrap.appendChild(h('div', { class: 'flex', style: 'flex-wrap:wrap;gap:14px' },
+          h('span', { class: 'small muted' }, aStatus.webhookEnabled ? 'Webhook active' : 'Webhook inactive'),
+          h('span', { class: 'small muted' }, `Delivered: ${aStatus.dispatchedCount}`),
+          aStatus.lastDispatchAt ? h('span', { class: 'small muted' }, `Last: ${timeAgo(new Date(aStatus.lastDispatchAt))}`) : null,
+          aStatus.lastEvalAt ? h('span', { class: 'small muted' }, `Last eval: ${timeAgo(new Date(aStatus.lastEvalAt))}`) : null,
+          h('span', { class: 'small muted' }, `Active conditions: ${aStatus.activeConditions}`)));
+        if (aStatus.lastError) {
+          statusWrap.appendChild(h('div', { class: 'callout warn section', html: `<strong>Last delivery error:</strong> ${esc(aStatus.lastError)}` }));
+        }
+      }
+      renderAlertStatus();
+    }
+
+    renderAlertForm();
+  }
+  loadAlertPanel();
+
   (async () => {
     try {
       const r = await api('/api/otel');
@@ -3563,6 +3783,7 @@ async function boot() {
   setInterval(pollSnapshots, 30000);
   setInterval(pollPolicies, 15000);
   setInterval(refreshStatus, 15000);
+  setInterval(checkBrowserAlerts, 60000); // no-op unless browser notifications are enabled + granted
 
   // First-run tour (once; replayable from Get started / FAQ).
   if (!tourSeen()) setTimeout(() => startTour(false), 900);

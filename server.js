@@ -16,6 +16,7 @@ const msb = require('./lib/msb');
 const audit = require('./lib/audit');
 const creds = require('./lib/creds');
 const otel = require('./lib/otel');
+const alerts = require('./lib/alerts');
 
 const PORT = Number(process.env.PORT || 4173);
 const HOST = '127.0.0.1';
@@ -1134,6 +1135,50 @@ route('POST', /^\/api\/self\/update$/, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------- alert delivery
+
+// GET /api/alerts-config — alert delivery settings. URL/header values are
+// secrets: the UI receives them (local owner), but they are never written to
+// the audit log, status output or error messages.
+route('GET', /^\/api\/alerts-config$/, async (req, res) => {
+  sendJson(res, 200, { config: alerts.getConfig(), status: alerts.getStatus() });
+});
+
+// PUT /api/alerts-config — update alert delivery settings. The audit trail
+// records only which flags/keys changed — never values.
+route('PUT', /^\/api\/alerts-config$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const before = alerts.getConfig();
+  const changes = [];
+  if (body.webhook) {
+    const after = alerts.saveConfig({ webhook: body.webhook }).webhook;
+    if (before.webhook.enabled !== after.enabled) changes.push(`webhook: ${after.enabled ? 'enabled' : 'disabled'}`);
+    if (before.webhook.url !== after.url) changes.push('webhook: url changed');
+    const bk = Object.keys(before.webhook.headers).sort().join(',');
+    const ak = Object.keys(after.headers).sort().join(',');
+    if (bk !== ak) changes.push(`webhook: header names [${ak || 'none'}]`);
+  }
+  if (body.types) {
+    const t = alerts.saveConfig({ types: body.types }).types;
+    changes.push(`types: ${Object.entries(t).map(([k, v]) => `${k}=${v ? 'on' : 'off'}`).join(' ')}`);
+  }
+  audit.append({ action: 'update alert config', args: changes.length ? changes : ['no change'], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { config: alerts.getConfig(), status: alerts.getStatus() });
+});
+
+// POST /api/alerts/test — fire a synthetic webhook delivery (config only)
+route('POST', /^\/api\/alerts\/test$/, async (req, res) => {
+  const c = alerts.getConfig();
+  if (!c.webhook.enabled || !c.webhook.url) return fail(res, 400, 'No webhook configured — enable one first.');
+  try {
+    await alerts.testDispatch();
+    sendJson(res, 200, { ok: true });
+  } catch (e) {
+    sendJson(res, 200, { ok: false, error: String(e.message || e).slice(0, 200) });
+  }
+});
+
 // ---------------------------------------------------------------- server
 
 function serveStatic(req, res, pathname) {
@@ -1183,6 +1228,7 @@ const server = http.createServer(async (req, res) => {
 setInterval(() => msb.resetCache(), 30000).unref();
 
 otel.init(); // opt-in OTLP metrics export (data/otel.json)
+alerts.init(); // opt-in alert webhook delivery (data/alerts.json)
 
 server.listen(PORT, HOST, () => {
   console.log(`msb-ui listening on http://${HOST}:${PORT}`);
