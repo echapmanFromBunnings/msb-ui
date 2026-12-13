@@ -50,6 +50,23 @@ Override the port with `$env:PORT = 5000`. If `msb` isn't found yet, the UI show
 clear "msb not installed" banner and picks the CLI up automatically once it appears
 (no restart needed).
 
+### Setup script & command alias
+
+Prefer one command? Run **`setup.ps1`** (PowerShell) or **`setup.cmd`** (cmd.exe) from the repo.
+It is idempotent and safe to re-run:
+
+1. checks Node.js ≥ 22 (LTS)
+2. locates the `msb` CLI (PATH → `%USERPROFILE%\.microsandbox\bin` → npm global prefix) and
+   offers to run the official Windows installer (`irm https://install.microsandbox.dev/windows | iex`) if missing
+3. verifies the CLI (`msb --version`, then `msb doctor` for host prerequisites such as Windows
+   Hypervisor Platform — `msb doctor --fix` applies supported host changes)
+4. installs an **`msb-ui`** alias (`msb-ui.cmd`) into a directory already on your PATH
+5. starts the server and opens <http://127.0.0.1:4173>
+
+After setup, open any terminal and just type **`msb-ui`** — it reuses a running server or
+starts one (minimized window) and opens the browser. Options: `-NoBrowser` (don't open a
+browser), `-SkipServer` (checks + alias only).
+
 ## Architecture
 
 ```mermaid
