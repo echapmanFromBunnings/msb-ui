@@ -152,3 +152,35 @@ Override port with `$env:PORT = 5000`.
 - **Launcher behaviour**: probes 127.0.0.1:4173; if a server is already up it just opens the browser, otherwise starts `node server.js` in a minimized "msb-ui server" window, waits up to 10s for the port, then opens the browser. Repo path/port are baked in at setup time.
 - **Gotchas hit (fixed)**: (1) Windows PowerShell 5.1 mis-parses UTF-8-without-BOM .ps1 files — the em dash bytes were read as CP1252 quotes; setup.ps1 is saved with a UTF-8 BOM. (2) `$ErrorActionPreference='Stop'` makes native-command stderr throw in PS 7+/2019+ semantics — the doctor/version probes run under a temporary `Continue` with manual exit-code handling.
 - **Verified**: setup.ps1 full run (Node 22.23.5 ok, msb 0.8.5 located, doctor healthy, alias created); `msb-ui` from fresh cmd and fresh PowerShell (already-running path); cold start via the alias after stopping the dev server (server came up on 4173 and serves /api/status). The alias is machine state, not repo content.
+
+## Fix: "the cpu graph scrolls forever on the screen"
+
+**Symptom:** the dashboard/drawer chart canvases grew without bound (measured
+5615 px wide inside a 5679 px parent), forcing endless horizontal scrolling.
+
+**Root cause:** a layout ratchet. Chart code sets `canvas.style.width =
+parent.clientWidth` and re-renders on a ResizeObserver. The chart panels
+(`.panel` inside `.two-col` / `.grid-3` grids) were content-sized because
+grid items default to `min-width: auto` — so each render that set the canvas
+to the parent's width also *enlarged* the parent by the canvas's padding/overflow,
+and the next ResizeObserver callback measured the bigger parent and widened the
+canvas again. Growth compounded every render/resize cycle.
+
+**Fix (CSS, public/styles.css):**
+
+- `.two-col > *, .grid-3 > * { min-width: 0 }` — grid children may shrink
+  below content size, so panels stay at their 1fr track width regardless of
+  canvas width.
+- `canvas { display: block; max-width: 100% }` — belt-and-braces clamp so a
+  canvas can never visually overflow its container in any other context.
+
+No JS change was needed: once panels stop growing, `parent.clientWidth` is
+stable and the existing rolling-window redraw keeps a fixed-width chart.
+Static assets are served `Cache-Control: no-cache`, so a normal reload picks
+the fix up.
+
+**Verified live:** restarted dashboard against running sandbox
+`msb-c189630d`; after 29 poll samples (~2.5 min) dashboard canvases held
+495 px (215 px when the drawer narrowed the column), drawer metrics canvases
+held 256 px each, `documentElement.scrollWidth` stayed at viewport width, and
+the drawer body never scrolled horizontally (scrollWidth == clientWidth == 559).
