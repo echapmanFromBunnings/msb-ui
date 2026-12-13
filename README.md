@@ -153,6 +153,13 @@ requests). To publish it:
 2. On GitHub: **Settings → Pages → Source: Deploy from a branch → `main` / `docs`**.
 3. The page is served at `https://<you>.github.io/<repo>/`.
 
+## Use with coding agents
+
+This repo ships the official [microsandbox Agent Skill](https://github.com/superradcompany/skills)
+under `.github/skills/microsandbox` (SKILL.md + CLI/SDK references), so coding
+agents working in this project can drive `msb` directly — creating and managing
+sandboxes, exec, images, and snapshots.
+
 ## Further reading
 
 - **[DECISIONS.md](DECISIONS.md)** — every significant design decision and rationale,
