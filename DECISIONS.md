@@ -628,3 +628,10 @@ msb install produces. The adapter now routes .cmd/.bat through the shell on
 Windows, and a synchronous spawn throw resolves as a structured error instead
 of crashing. Also hardened the startup probe (`.catch`) so a probe failure
 can never take the server down at boot.
+## Sandbox templates (gap list item 4)
+
+- Saved create-configurations: a template stores `{id, image, cpus, memory, security, netPolicy, domains, policyId}` in `data/sandbox-templates.json` (same flat-file pattern as policies/net-policies — no new deps, no new persistence mechanism).
+- New API: `GET/POST /api/sandbox-templates` and `DELETE /api/sandbox-templates/:id`. Template names are slugged/validated (`[a-z0-9._-]`); image is required; domains and policyId are validated against the same rules as the create route so a template can never smuggle an invalid config into `msb create`.
+- Audited as `save sandbox template` / `delete sandbox template` (name + image only — no secrets can be in a template since credentials are registry-side, not per-create).
+- UI: a Templates row in the New sandbox slideover — dropdown applies a template to the form (image, limits, security, network/policy; policy binding preferred when it exists), plus a name field with Save as template and a confirm-gated Delete for the selected template. Templates never auto-create sandboxes; they only prefill, so the user still reviews before booting.
+- Bug found during browser verification: `confirmAction(btn, …)` toggles armed state when *called*, so calling it at build time armed the Delete button once instead of wiring a click handler — wrapped in a click listener. Verified end-to-end in the browser: save → appears in dropdown → apply fills the form → delete (two-click confirm) removes it.

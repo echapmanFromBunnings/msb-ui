@@ -419,6 +419,52 @@ route('POST', /^\/api\/sandboxes$/, async (req, res) => {
   sendJson(res, 200, { ok: true, appliedPolicy: policy || 'open', policyId: policyObj?.id || null, stdout: r.stdout, stderr: r.stderr });
 });
 
+// ------------------------------------------------------- sandbox templates
+// Saved create-configurations (image, resources, net settings, policy) stored
+// in data/sandbox-templates.json — the create form can re-apply or delete them.
+
+const TEMPLATE_FILE = path.join(__dirname, 'data', 'sandbox-templates.json');
+function loadTemplates() { return loadJsonFile(TEMPLATE_FILE, {}); }
+
+route('GET', /^\/api\/sandbox-templates$/, async (req, res) => {
+  sendJson(res, 200, { templates: loadTemplates() });
+});
+
+route('POST', /^\/api\/sandbox-templates$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const id = String(body.id || '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) return fail(res, 400, 'Invalid template name — lowercase letters, digits, . _ - (max 64)');
+  const image = String(body.image || '').trim();
+  if (!image) return fail(res, 400, 'image is required');
+  const t = { id, image, createdAt: new Date().toISOString() };
+  if (body.cpus) t.cpus = Number(body.cpus) || null;
+  if (body.memory) t.memory = String(body.memory).trim().slice(0, 16);
+  if (['default', 'restricted'].includes(body.security)) t.security = body.security;
+  if (['open', 'allowlist', 'deny'].includes(body.netPolicy)) t.netPolicy = body.netPolicy;
+  if (Array.isArray(body.domains)) t.domains = body.domains.filter((d) => typeof d === 'string' && DOMAIN_RE.test(d)).slice(0, 50);
+  if (body.policyId) {
+    const pol = loadPolicies()[String(body.policyId).toLowerCase()];
+    if (!pol) return fail(res, 400, `Unknown policy: ${body.policyId}`);
+    t.policyId = pol.id;
+  }
+  const all = loadTemplates();
+  all[id] = t;
+  saveJsonFile(TEMPLATE_FILE, all);
+  audit.append({ action: 'save sandbox template', args: [id, image], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { ok: true, template: t });
+});
+
+route('DELETE', /^\/api\/sandbox-templates\/([^/]+)$/, async (req, res, m) => {
+  const id = decodeURIComponent(m[1]).toLowerCase();
+  const all = loadTemplates();
+  if (!all[id]) return fail(res, 404, `Unknown template: ${id}`);
+  delete all[id];
+  saveJsonFile(TEMPLATE_FILE, all);
+  audit.append({ action: 'delete sandbox template', args: [id], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { ok: true });
+});
+
 // ------------------------------------------------------- net policies
 
 // GET /api/net-policies — all stored per-sandbox policies

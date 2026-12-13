@@ -929,6 +929,83 @@ function openCreateSlideOver(prefill = {}) {
   };
   polSelect.addEventListener('change', applyPolicySelection);
 
+  // ----- saved templates: re-apply a create configuration -----
+  let templates = {};
+  const tplSelect = h('select', { class: 'input' }, h('option', { value: '' }, '— start blank —'));
+  const renderTemplates = () => {
+    tplSelect.innerHTML = '';
+    tplSelect.appendChild(h('option', { value: '' }, '— start blank —'));
+    for (const t of Object.values(templates).sort((a, b) => a.id.localeCompare(b.id))) {
+      tplSelect.appendChild(h('option', { value: t.id }, `${t.id} — ${t.image}`));
+    }
+  };
+  api('/api/sandbox-templates').then((d) => { templates = d.templates || {}; renderTemplates(); }).catch(() => {});
+  const applyTemplate = (id) => {
+    const t = templates[id];
+    if (!t) return;
+    if (t.image) imgInput.value = t.image;
+    if (t.cpus) cpusInput.value = t.cpus;
+    if (t.memory) memInput.value = t.memory;
+    if (t.security) secSelect.value = t.security;
+    if (t.policyId && [...polSelect.options].some((o) => o.value === t.policyId)) {
+      polSelect.value = t.policyId;
+    } else if (t.netPolicy) {
+      policyMode = t.netPolicy;
+      renderChips();
+      domainsArea.disabled = policyMode !== 'allowlist';
+      domainsArea.value = (t.domains || []).join('\n');
+    }
+    applyPolicySelection();
+  };
+  tplSelect.addEventListener('change', () => { if (tplSelect.value) applyTemplate(tplSelect.value); });
+  const tplNameInput = h('input', { class: 'input mono', placeholder: 'template name (e.g. python-workbench)' });
+  const saveTplBtn = h('button', { class: 'btn ghost' }, 'Save as template');
+  const delTplBtn = h('button', { class: 'btn ghost sm' }, 'Delete');
+  saveTplBtn.addEventListener('click', async () => {
+    const name = tplNameInput.value.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) return toast('Template name: lowercase letters, digits, . _ - ', 'error');
+    if (!imgInput.value.trim()) return toast('Pick an image before saving a template', 'error');
+    const t = { id: name, image: imgInput.value.trim() };
+    if (cpusInput.value) t.cpus = Number(cpusInput.value);
+    if (memInput.value.trim()) t.memory = memInput.value.trim();
+    if (secSelect.value !== 'default') t.security = secSelect.value;
+    if (polSelect.value) t.policyId = polSelect.value;
+    else if (policyMode !== 'open') {
+      t.netPolicy = policyMode;
+      t.domains = domainsArea.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+    }
+    try {
+      await api('/api/sandbox-templates', { method: 'POST', body: t });
+      templates = (await api('/api/sandbox-templates')).templates || {};
+      tplSelect.value = name;
+      renderTemplates();
+      tplNameInput.value = '';
+      toast(`Template “${name}” saved`, 'ok');
+      pushEvent(`UI: saved sandbox template ${esc(name)}`, 'info');
+    } catch (e) { toast(e.message, 'error'); }
+  });
+  delTplBtn.addEventListener('click', () => confirmAction(delTplBtn, 'Delete template?', async () => {
+    const id = tplSelect.value;
+    if (!id) return toast('Select a template first', 'error');
+    try {
+      await api(`/api/sandbox-templates/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      templates = (await api('/api/sandbox-templates')).templates || {};
+      tplSelect.value = '';
+      renderTemplates();
+      toast(`Template “${id}” deleted`, 'ok');
+    } catch (e) { toast(e.message, 'error'); }
+  }));
+  const templatesRow = h('div', { class: 'field' },
+    h('label', {}, 'Templates'),
+    h('div', { class: 'form-row', style: 'align-items:flex-end' },
+      h('div', { class: 'field', style: 'flex:2' }, tplSelect),
+      h('div', { class: 'field', style: 'flex:2' }, tplNameInput),
+      h('div', { class: 'field', style: 'flex:0' }, saveTplBtn),
+      h('div', { class: 'field', style: 'flex:0' }, delTplBtn),
+    ),
+    h('span', { class: 'form-hint' }, 'Saving stores the current form (image, limits, security, network/policy) under a name. Applying fills the form — edit before creating.'),
+  );
+
   const existing = prefill.name && state.netPolicies[prefill.name];
   const submit = async (btn) => {
     setBusy(btn, true, 'Creating…');
@@ -966,6 +1043,7 @@ function openCreateSlideOver(prefill = {}) {
   }
   sov.appendChild(h('div', { class: 'field' }, h('label', {}, 'Name'), nameInput));
   sov.appendChild(h('div', { class: 'field' }, h('label', {}, 'Image'), imgInput, dl));
+  sov.appendChild(templatesRow);
   sov.appendChild(h('div', { class: 'field' }, h('label', {}, 'Policy'), polSelect, polHintEl));
   sov.appendChild(netField);
   sov.appendChild(domainsField);
