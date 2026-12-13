@@ -784,6 +784,114 @@ route('POST', /^\/api\/pull$/, async (req, res) => {
   sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
 });
 
+// ------------------------------------------------------- file transfer
+
+// 32 MiB per direction — msb copy is a straight file copy; larger transfers
+// belong in a registry/volume workflow. The UI warns before attempting.
+const MAX_TRANSFER = 32 * 1024 * 1024;
+const TRANSFER_TMP = path.join(os.tmpdir(), 'msb-ui-transfers');
+
+async function ensureTransferTmp() {
+  await fs.promises.mkdir(TRANSFER_TMP, { recursive: true });
+}
+
+// Stream a raw request body (not JSON) to a temp file with a hard size cap.
+function streamToTempFile(req) {
+  return new Promise((resolve, reject) => {
+    ensureTransferTmp().then(() => {
+      const tmp = path.join(TRANSFER_TMP, `up-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+      const ws = fs.createWriteStream(tmp);
+      let size = 0;
+      let failed = false;
+      const abort = (err) => {
+        if (failed) return;
+        failed = true;
+        reject(err);
+        req.destroy();
+        ws.destroy();
+        fs.promises.unlink(tmp).catch(() => {});
+      };
+      req.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > MAX_TRANSFER) {
+          const e = new Error(`File exceeds the ${MAX_TRANSFER / 1048576} MiB transfer limit`);
+          e.tooLarge = true;
+          abort(e);
+        }
+      });
+      req.pipe(ws);
+      ws.on('finish', () => resolve({ tmp, size }));
+      ws.on('error', reject);
+      req.on('error', (e) => abort(e));
+    }, reject);
+  });
+}
+
+// POST /api/files/upload — raw bytes body; headers: x-sandbox, x-dest-dir,
+// x-filename (URL-encoded). Lands at <dest-dir>/<filename> in the guest.
+route('POST', /^\/api\/files\/upload$/, async (req, res) => {
+  const sandbox = req.headers['x-sandbox'];
+  const destDir = req.headers['x-dest-dir'] || '/tmp';
+  let filename = req.headers['x-filename'] || 'upload.bin';
+  try { filename = decodeURIComponent(filename); } catch { /* keep raw */ }
+  if (!sandbox || !validName(sandbox)) return fail(res, 400, 'x-sandbox header is required');
+  if (!/^\/[A-Za-z0-9._\/-]*$/.test(destDir) || destDir.includes('..')) {
+    return fail(res, 400, 'Invalid destination directory (absolute path, no "..")');
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(filename)) {
+    return fail(res, 400, 'Invalid file name (no path separators)');
+  }
+  let tmp = null;
+  try {
+    const r = await streamToTempFile(req);
+    tmp = r.tmp;
+    if (r.size === 0) return fail(res, 400, 'Empty upload');
+    const dest = `${sandbox}:${destDir.replace(/\/+$/, '')}/${filename}`;
+    const out = await run('copy file in', ['copy', tmp, dest], { timeoutMs: 120000 });
+    const err = cliResult(out);
+    if (err) return fail(res, err.status, err.body.message, err.body);
+    sendJson(res, 200, { ok: true, dest, size: r.size, stdout: out.stdout, stderr: out.stderr });
+  } catch (e) {
+    fail(res, e.tooLarge ? 413 : 500, e.message);
+  } finally {
+    if (tmp) fs.promises.unlink(tmp).catch(() => {});
+  }
+});
+
+// GET /api/files/download?sandbox=X&path=/abs/guest/path
+route('GET', /^\/api\/files\/download$/, async (req, res, m, url) => {
+  const sandbox = url.searchParams.get('sandbox');
+  const gpath = url.searchParams.get('path') || '';
+  if (!sandbox || !validName(sandbox)) return fail(res, 400, 'sandbox is required');
+  if (!gpath.startsWith('/') || gpath.length > 500 || gpath.includes('\n')) {
+    return fail(res, 400, 'path must be an absolute guest path');
+  }
+  await ensureTransferTmp();
+  const tmp = path.join(TRANSFER_TMP, `down-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  try {
+    const out = await run('copy file out', ['copy', `${sandbox}:${gpath}`, tmp], { timeoutMs: 120000 });
+    const err = cliResult(out);
+    if (err) return fail(res, err.status, err.body.message, err.body);
+    const st = fs.statSync(tmp);
+    if (st.size > MAX_TRANSFER) {
+      fs.promises.unlink(tmp).catch(() => {});
+      return fail(res, 413, `File exceeds the ${MAX_TRANSFER / 1048576} MiB transfer limit`);
+    }
+    const name = (path.basename(gpath) || 'download').replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${name}"`,
+      'Content-Length': st.size,
+      'Cache-Control': 'no-store',
+    });
+    fs.createReadStream(tmp).pipe(res);
+  } catch (e) {
+    fail(res, 500, e.message);
+  } finally {
+    fs.promises.unlink(tmp).catch(() => {});
+  }
+});
+
 // ---------------------------------------------------------- snapshots
 
 // GET /api/snapshots — list groups

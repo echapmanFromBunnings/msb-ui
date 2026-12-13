@@ -504,3 +504,21 @@ User: clicking an alert should arrive at the audit timeline "pre-filtered to wha
 - Verified in browser: dashboard card → failed+24h (45 rows), blocked alert → q=blocked+24h (9 rows), clearing the text box restores the table.
 ## Gap-list item 1: snapshot lifecycle — per-checkpoint restore
 Most of this already existed (capture from Snapshots view + drawer, restore, remove with the Windows-bug workaround text, all audit-logged via run()). The real gap: the per-checkpoint Restore button sent the GROUP (head checkpoint) regardless of which row you clicked. Now it restores the exact checkpoint using the CLI's member reference `group:checkpoint` (verified against msb 0.8.5: `msb restore ui-test:cp1 --name X` boots the right checkpoint). The server's restore validation accepts `group`, `group:member` and `snap_...` IDs (was strict name regex, which rejected the colon). Verified end-to-end through the API, then removed the test sandboxes + group.
+## File transfer: native `msb copy` through the UI (gap item 2)
+
+- msb 0.8.5 has a first-class `msb copy SRC DEST` where either side may be
+  `sandbox:/abs/path` — verified live in both directions, so no tar-over-exec
+  fallback was needed. New server endpoints stream the raw body to a temp file
+  (32 MiB cap, size-checkable before spawn), then shell out; download copies
+  out to a temp file, size-checks, and streams back with attachment headers.
+  Temp files live in `%TEMP%\msb-ui-transfers` and are deleted after every
+  request. Guest paths are rejected above the cap rather than buffered.
+- The sandbox drawer gained a **Files** tab (Console is for commands; file
+  transfer is a different primitive). It has a directory browser (uses the
+  existing audited exec endpoint, so tool policies apply to it), an upload
+  form with a real XHR progress bar, and a download form with a size warning.
+  Copying is deliberately **not** treated as an exec command: the tab states
+  that tool policies govern console commands, not file copies.
+- Every transfer is audited (`copy file in` / `copy file out`) with the
+  sandbox, path, direction and size; the local staging path is never written
+  to the audit log.

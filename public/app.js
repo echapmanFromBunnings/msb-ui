@@ -170,6 +170,7 @@ const ICONS = {
   dashboard: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1"/><rect x="9" y="9" width="5.5" height="5.5" rx="1"/></svg>',
   sandbox: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5 14 4v8l-6 2.5L2 12V4z"/><path d="M2 4l6 2.5L14 4M8 6.5V14"/></svg>',
   image: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="3" width="13" height="10" rx="1.5"/><circle cx="5.5" cy="7" r="1.2"/><path d="M2 12.5 6 9l3 2.5 3-3 2 2"/></svg>',
+  upload: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 10.5V2.5M4.8 5.7 8 2.5l3.2 3.2"/><path d="M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2"/></svg>',
   snapshot: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2"/></svg>',
   security: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5 13.5 4v4c0 3.5-2.3 5.6-5.5 6.5C4.8 13.6 2.5 11.5 2.5 8V4z"/><path d="M5.8 8l1.6 1.6 3-3.2"/></svg>',
   play: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8v10.4c0 .8.9 1.3 1.6.9l8-5.2c.6-.4.6-1.4 0-1.8l-8-5.2c-.7-.4-1.6.1-1.6.9z"/></svg>',
@@ -1738,6 +1739,7 @@ const DRAWER_TABS = [
   { id: 'overview', label: 'Overview' },
   { id: 'metrics', label: 'Metrics' },
   { id: 'exec', label: 'Console' },
+  { id: 'files', label: 'Files' },
   { id: 'logs', label: 'Logs' },
 ];
 
@@ -2014,6 +2016,7 @@ async function renderDrawer(sb) {
   // unknown tab ids fall back to overview so links can never land on a blank drawer
   if (tab === 'metrics') renderMetricsTab(false);
   else if (tab === 'exec') renderExecTab(body);
+  else if (tab === 'files') renderFilesTab(body);
   else if (tab === 'logs') renderLogsTab(body);
   else renderOverviewTab(body, sb);
 }
@@ -2370,6 +2373,151 @@ function renderExecTab(body) {
   );
   body.appendChild(hist);
   input.focus();
+}
+
+// ------------------------------------------------------- files tab
+
+const MAX_TRANSFER_MB = 32;
+
+function renderFilesTab(body) {
+  body.innerHTML = '';
+  const name = state.drawer.name;
+  const sb = state.sandboxes.find((s) => sbName(s) === name);
+  const running = sb ? isRunning(sb) : false;
+
+  body.appendChild(h('div', { class: 'callout', style: 'margin-bottom:12px' },
+    h('strong', {}, 'File transfer via msb copy'),
+    h('span', {}, ` — push files into and pull files out of “${esc(name)}”. Transfers are capped at ${MAX_TRANSFER_MB} MiB per direction and audit-logged (copy file in/out). Note: tool policies govern commands (Console); file copies are a separate CLI operation.`),
+  ));
+
+  if (!running) {
+    body.appendChild(h('div', { class: 'callout warn' },
+      h('strong', {}, `Sandbox “${esc(name)}” is not running`),
+      h('span', {}, ` — current state: ${esc(sb ? sbStatus(sb) : 'unknown')}. Start it first; transfers need a live microVM.`),
+    ));
+    return;
+  }
+
+  const msg = h('div', { id: 'files-msg' });
+
+  // ---- browse (via the policy-checked exec endpoint)
+  const dirInput = h('input', { class: 'input mono', id: 'files-dir', value: '/tmp', spellcheck: 'false' });
+  const lsOut = h('div', { class: 'console', id: 'files-ls', style: 'height:180px' },
+    h('span', { class: 'meta' }, 'Directory listing (ls -la) — run through the policy-checked exec endpoint.'));
+  const listDir = async () => {
+    const dir = (dirInput.value.trim() || '/').replace(/\s+/g, '');
+    lsOut.innerHTML = '';
+    lsOut.appendChild(h('span', { class: 'meta' }, `$ ls -la ${dir}\n`));
+    try {
+      const d = await api('/api/exec', { method: 'POST', body: { name, command: `ls -la ${dir}` } });
+      if (d.stdout) lsOut.appendChild(h('span', { class: 'console-line' }, d.stdout));
+      if (d.stderr) lsOut.appendChild(h('span', { class: 'console-line stderr' }, d.stderr));
+      if (typeof d.exitCode === 'number' && d.exitCode !== 0) {
+        lsOut.appendChild(h('span', { class: 'console-line stderr' }, `— exit ${d.exitCode} (not a directory? blocked by tool policy?)`));
+      }
+    } catch (e) {
+      lsOut.appendChild(h('span', { class: 'console-line stderr' }, `error: ${e.message}`));
+    }
+  };
+  body.appendChild(h('div', { class: 'panel', style: 'margin-bottom:12px' },
+    h('div', { class: 'panel-title' }, 'Browse guest directory'),
+    h('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px' },
+      dirInput,
+      h('button', { class: 'btn sm', onclick: listDir }, 'List'),
+    ),
+    lsOut,
+  ));
+
+  // ---- upload
+  const fileInput = h('input', { type: 'file', id: 'files-file', style: 'font-size:12px' });
+  const upDir = h('input', { class: 'input mono', id: 'files-updir', value: '/tmp', spellcheck: 'false' });
+  const upProg = h('div', { class: 'hidden', style: 'margin-top:8px' },
+    h('div', { class: 'progress-track' }, h('div', { class: 'progress-bar', id: 'files-upbar', style: 'width:0%' })),
+    h('div', { class: 'faint small', id: 'files-uptext', style: 'margin-top:4px' }),
+  );
+  const upload = () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) { toast('Choose a file first', 'warn'); return; }
+    if (f.size > MAX_TRANSFER_MB * 1048576) {
+      msg.innerHTML = '';
+      msg.appendChild(h('div', { class: 'msg error' }, `“${esc(f.name)}” is ${fmtBytes(f.size)} — over the ${MAX_TRANSFER_MB} MiB limit. Split it or move it via a registry/volume.`));
+      return;
+    }
+    const destDir = (upDir.value.trim() || '/tmp').replace(/\s+/g, '');
+    msg.innerHTML = '';
+    upProg.classList.remove('hidden');
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/files/upload');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('x-sandbox', name);
+    xhr.setRequestHeader('x-dest-dir', destDir);
+    xhr.setRequestHeader('x-filename', encodeURIComponent(f.name));
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      const pct = Math.round((ev.loaded / ev.total) * 100);
+      $('#files-upbar').style.width = pct + '%';
+      $('#files-uptext').textContent = `Uploading ${f.name} — ${pct}% (${fmtBytes(ev.loaded)} / ${fmtBytes(f.size)})`;
+    };
+    xhr.onload = () => {
+      upProg.classList.add('hidden');
+      let d = {};
+      try { d = JSON.parse(xhr.responseText); } catch { /* ignore */ }
+      if (xhr.status === 200) {
+        msg.appendChild(h('div', { class: 'msg ok' }, `Uploaded ${esc(f.name)} (${fmtBytes(f.size)}) → ${esc(destDir)}/${esc(f.name)}`));
+        toast('File uploaded', 'ok');
+      } else {
+        msg.appendChild(h('div', { class: 'msg error' }, esc(d.error || `Upload failed (HTTP ${xhr.status})`)));
+      }
+    };
+    xhr.onerror = () => { upProg.classList.add('hidden'); msg.appendChild(h('div', { class: 'msg error' }, 'Upload failed — network error.')); };
+    xhr.send(f);
+  };
+  body.appendChild(h('div', { class: 'panel', style: 'margin-bottom:12px' },
+    h('div', { class: 'panel-title' }, 'Upload to sandbox'),
+    h('div', { class: 'form-row' },
+      h('div', { class: 'field', style: 'flex:2' }, h('label', {}, 'File'), fileInput),
+      h('div', { class: 'field' }, h('label', {}, 'Destination directory'), upDir),
+      h('button', { class: 'btn primary', onclick: upload }, icon('upload'), 'Upload'),
+    ),
+    upProg, msg,
+    h('span', { class: 'form-hint' }, `Lands at <destination>/<filename> in the guest. Max ${MAX_TRANSFER_MB} MiB.`),
+  ));
+
+  // ---- download
+  const dlPath = h('input', { class: 'input mono', id: 'files-dlpath', placeholder: '/tmp/in.txt', spellcheck: 'false' });
+  const download = async () => {
+    const p = dlPath.value.trim();
+    msg.innerHTML = '';
+    if (!p.startsWith('/')) { msg.appendChild(h('div', { class: 'msg error' }, 'Enter an absolute guest path (e.g. /tmp/in.txt).')); return; }
+    msg.appendChild(h('div', { class: 'msg info' }, `Pulling ${esc(p)}…`));
+    try {
+      const resp = await fetch(`/api/files/download?sandbox=${encodeURIComponent(name)}&path=${encodeURIComponent(p)}`);
+      if (!resp.ok) {
+        let d = {};
+        try { d = await resp.json(); } catch { /* ignore */ }
+        throw new Error(d.error || `HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const fname = (p.split('/').pop() || 'download');
+      const a = h('a', { href: URL.createObjectURL(blob), download: fname }, `Downloaded ${esc(fname)} (${fmtBytes(blob.size)}) — click to save`);
+      a.style.cssText = 'display:block;margin-top:6px';
+      msg.innerHTML = '';
+      msg.appendChild(h('div', { class: 'msg ok' }, `Pulled ${esc(p)} (${fmtBytes(blob.size)}): `));
+      msg.lastChild.appendChild(a);
+      toast('File downloaded', 'ok');
+    } catch (e) {
+      msg.innerHTML = '';
+      msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+    }
+  };
+  body.appendChild(h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Download from sandbox'),
+    h('div', { class: 'form-row' },
+      h('div', { class: 'field', style: 'flex:2' }, h('label', {}, 'Guest file path'), dlPath),
+      h('button', { class: 'btn', onclick: download }, 'Pull file'),
+    ),
+    h('span', { class: 'form-hint' }, `Max ${MAX_TRANSFER_MB} MiB. The browser's save dialog handles the rest.`),
+  ));
 }
 
 // ------------------------------------------------------- logs tab
