@@ -185,6 +185,7 @@ const ICONS = {
   help: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M6.2 6.2A1.9 1.9 0 0 1 8 5c1 0 1.9.8 1.9 1.8 0 1.2-1.1 1.5-1.6 2.1-.2.3-.3.6-.3 1"/><circle cx="8" cy="11.8" r=".7" fill="currentColor" stroke="none"/></svg>',
   logs: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2a4 4 0 0 1 4 4v2.6l1.2 2.2H2.8L4 8.6V6a4 4 0 0 1 4-4z"/><path d="M6.5 13a1.6 1.6 0 0 0 3 0"/></svg>',
   pulse: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 8h3l1.8-4.5 3.4 9 1.8-4.5h3"/></svg>',
+  chart: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 13.5h11"/><path d="M4 13.5V8.5"/><path d="M8 13.5V4"/><path d="M12 13.5V6.5"/></svg>',
 };
 function icon(name) {
   return h('span', { class: 'icon', html: ICONS[name] || '', style: 'display:inline-flex;width:14px;height:14px' });
@@ -380,12 +381,16 @@ async function pollPolicies() {
 }
 
 async function pollAudit() {
-  if (state.view !== 'logs') return;
+  if (state.view !== 'logs' && state.view !== 'usage') return;
   try {
     const d = await api('/api/audit?limit=500');
     state.auditEntries = d.entries || [];
-    renderAuditTable();
-    renderLogsAlerts();
+    if (state.view === 'logs') {
+      renderAuditTable();
+      renderLogsAlerts();
+    } else {
+      renderUsageBody();
+    }
   } catch { /* ignore */ }
 }
 
@@ -410,6 +415,7 @@ const GOV_VIEWS = [
 // Insights area: usage analytics and telemetry export.
 const INSIGHT_VIEWS = [
   { id: 'telemetry', label: 'Telemetry', icon: 'pulse' },
+  { id: 'usage', label: 'Usage & egress', icon: 'chart' },
 ];
 
 // Help section: onboarding, runbooks, FAQ — grouped under one nav label.
@@ -479,6 +485,7 @@ function setView(view) {
   else if (view === 'security') renderSecurity(main);
   else if (view === 'logs') renderLogs(main);
   else if (view === 'telemetry') renderTelemetry(main);
+  else if (view === 'usage') renderUsage(main);
   else if (view === 'getstarted') renderGetStarted(main);
   else if (view === 'guides') renderGuides(main);
   else if (view === 'faq') renderFaq(main);
@@ -2443,8 +2450,241 @@ function renderTelemetry(main) {
 }
 
 // ================================================================
-//  Guides — static in-app runbook (no external fetches)
+//  Usage & egress — analytics derived from the audit log
 // ================================================================
+
+const usageState = { window: '24h', drill: null }; // drill: { kind:'tool'|'domain', value }
+
+// Pull the guest command out of an "exec in <name>" audit entry's args.
+// Server stores: ['exec', name, '--no-tty', '--', ...tokens] (or sh -c form).
+function execCommandFromEntry(e) {
+  const args = e.args || [];
+  const i = args.indexOf('--');
+  if (i === -1) return null;
+  let rest = args.slice(i + 1);
+  if ((rest[0] === 'sh' || rest[0] === 'bash') && rest[1] === '-c') rest = rest.slice(2);
+  const cmd = rest.join(' ').trim();
+  return cmd || null;
+}
+
+// Best-effort tool name: first token, basename (no path), lowercased.
+function normToolName(cmd) {
+  const t = (cmd || '').trim().split(/\s+/)[0] || '';
+  const base = t.split('/').pop() || t;
+  return base.toLowerCase();
+}
+
+const FILE_TLDS = new Set(['txt', 'log', 'json', 'py', 'sh', 'conf', 'cfg', 'csv', 'yaml', 'yml', 'md', 'xml', 'html', 'js', 'ts', 'c', 'h', 'deb', 'rpm', 'gz', 'zip', 'tar', 'bz2', 'xz', '7z', 'png', 'jpg', 'pdf', 'so', 'a', 'o', 'bin', 'exe', 'lock', 'env', 'ini', 'toml']);
+
+// Best-effort domain extraction from a command line: URLs first, then
+// bare hostname-looking tokens (skipping obvious file names).
+function extractDomains(cmd) {
+  const out = new Set();
+  if (!cmd) return [...out];
+  const urlRe = /https?:\/\/([A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi;
+  let m;
+  while ((m = urlRe.exec(cmd))) out.add(m[1].toLowerCase());
+  for (const tok of cmd.trim().split(/\s+/)) {
+    if (tok.startsWith('-')) continue;
+    const t = tok.replace(/^['"]|['"]$/g, '');
+    if (!/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(t)) continue;
+    const parts = t.split('.');
+    const tld = parts[parts.length - 1].toLowerCase();
+    if (FILE_TLDS.has(tld) || tld.length < 2) continue;
+    out.add(t.toLowerCase());
+  }
+  return [...out];
+}
+
+const NET_FAIL_RE = /not allowed|denied|blocked|resolve|name or service not known|network is unreachable|connection refused|timed?\s?out|unreachable|no route to host/i;
+
+function computeUsage(entries, windowMs) {
+  const cutoff = Date.now() - windowMs;
+  const inWin = entries.filter((e) => windowMs === Infinity || new Date(e.ts).getTime() >= cutoff);
+
+  const tools = new Map(); // tool -> { count, failCount, sandboxes:Set, last, sample }
+  const egress = new Map(); // domain -> { count, blocked, failed, sandboxes:Set, last }
+
+  for (const e of inWin) {
+    let mE;
+    if ((mE = /^exec in (\S+)$/.exec(e.action))) {
+      const name = mE[1];
+      const cmd = execCommandFromEntry(e);
+      if (!cmd) continue;
+      const tool = normToolName(cmd);
+      if (!tool) continue;
+      const t = tools.get(tool) || { count: 0, failCount: 0, sandboxes: new Set(), last: 0, sample: cmd };
+      t.count += 1;
+      if (!e.ok) t.failCount += 1;
+      t.sandboxes.add(name);
+      const ts = new Date(e.ts).getTime();
+      if (ts > t.last) { t.last = ts; t.sample = cmd; }
+      tools.set(tool, t);
+      // A failed exec whose stderr looks like a network problem is also an
+      // egress signal (e.g. a domain denied by the sandbox network policy).
+      if (!e.ok && NET_FAIL_RE.test(e.stderr || '')) {
+        for (const d of extractDomains(cmd)) {
+          const g = egress.get(d) || { count: 0, blocked: 0, failed: 0, sandboxes: new Set(), last: 0 };
+          g.count += 1;
+          g.failed += 1;
+          g.sandboxes.add(name);
+          if (ts > g.last) g.last = ts;
+          egress.set(d, g);
+        }
+      }
+    } else if ((mE = /^exec blocked in (\S+)$/.exec(e.action))) {
+      const name = mE[1];
+      const cmd = String((e.args || [])[1] || '');
+      for (const d of extractDomains(cmd)) {
+        const g = egress.get(d) || { count: 0, blocked: 0, failed: 0, sandboxes: new Set(), last: 0 };
+        g.count += 1;
+        g.blocked += 1;
+        g.sandboxes.add(name);
+        const ts = new Date(e.ts).getTime();
+        if (ts > g.last) g.last = ts;
+        egress.set(d, g);
+      }
+    }
+  }
+
+  const topTools = [...tools.entries()].sort((a, b) => b[1].count - a[1].count || b[1].last - a[1].last).slice(0, 15);
+  const topEgress = [...egress.entries()].sort((a, b) => b[1].count - a[1].count || b[1].last - a[1].last).slice(0, 15);
+  return { topTools, topEgress, total: inWin.length };
+}
+
+function renderUsage(main) {
+  main.appendChild(viewHeader('Usage & egress', 'analytics derived from the audit log',
+    h('button', { class: 'btn', onclick: () => pollAudit() }, icon('refresh'), 'Refresh')));
+
+  const windowSel = h('select', {
+    class: 'input', style: 'width:auto',
+    onchange: (ev) => { usageState.window = ev.target.value; usageState.drill = null; renderUsageBody(); },
+  },
+    h('option', { value: '24h', selected: usageState.window === '24h' }, 'Last 24 hours'),
+    h('option', { value: '7d', selected: usageState.window === '7d' }, 'Last 7 days'),
+    h('option', { value: 'all', selected: usageState.window === 'all' }, 'All time'),
+  );
+  main.appendChild(h('div', { class: 'flex', style: 'gap:8px;margin-bottom:12px;align-items:center' },
+    h('span', { class: 'small muted' }, 'Window'), windowSel));
+
+  const body = h('div', { id: 'usage-body' });
+  main.appendChild(body);
+  renderUsageBody();
+
+  viewTimer = setInterval(pollAudit, 10000);
+  pollAudit();
+}
+
+function renderUsageBody() {
+  const body = $('#usage-body');
+  if (!body) return;
+  body.innerHTML = '';
+  const entries = state.auditEntries || [];
+  const windowMs = usageState.window === '24h' ? 86400e3 : usageState.window === '7d' ? 7 * 86400e3 : Infinity;
+  const { topTools, topEgress, total } = computeUsage(entries, windowMs);
+
+  // --- drill-down section (renders above the tables) ---
+  if (usageState.drill) {
+    body.appendChild(renderUsageDrill(entries, windowMs));
+  }
+
+  // --- most-run commands ---
+  const toolsPanel = h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Most-run commands'),
+    h('div', { class: 'small muted', style: 'margin-bottom:10px' },
+      `Guest commands run through the console, normalised to their first token (${total} audit entries in window). Click a row to see the underlying audit entries.`),
+  );
+  if (!topTools.length) {
+    toolsPanel.appendChild(h('div', { class: 'empty-state' }, 'No console commands in this window yet — run something from a sandbox\u2019s Console tab.'));
+  } else {
+    const max = topTools[0][1].count;
+    toolsPanel.appendChild(h('table', { class: 'table' },
+      h('thead', {}, h('tr', {},
+        h('th', {}, '#'), h('th', {}, 'Command'), h('th', {}, 'Runs'), h('th', {}, 'Sandboxes'), h('th', {}, 'Failed'), h('th', {}, 'Last run'))),
+      h('tbody', {}, topTools.map(([tool, t], i) => h('tr', {
+        style: 'cursor:pointer', title: `Latest: ${t.sample}`,
+        onclick: () => { usageState.drill = { kind: 'tool', value: tool }; renderUsageBody(); },
+      },
+        h('td', { class: 'faint' }, String(i + 1)),
+        h('td', {}, h('span', { class: 'inline-code' }, esc(tool))),
+        h('td', {}, h('div', { class: 'flex', style: 'align-items:center;gap:8px' },
+          h('span', {}, String(t.count)),
+          h('div', { style: `flex:1;max-width:120px;height:6px;background:var(--bg-3);border-radius:3px` },
+            h('div', { style: `height:6px;border-radius:3px;background:var(--accent);opacity:.7;width:${Math.max(4, Math.round((t.count / max) * 100))}%` })))),
+        h('td', { class: 'small muted' }, [...t.sandboxes].join(', ')),
+        h('td', {}, t.failCount ? h('span', { class: 'pill warn' }, String(t.failCount)) : h('span', { class: 'faint' }, '—')),
+        h('td', { class: 'nowrap faint' }, timeAgo(new Date(t.last).toISOString())),
+      ))),
+    ));
+  }
+  body.appendChild(toolsPanel);
+
+  // --- top egress domains ---
+  const egressPanel = h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Top egress domains'),
+    h('div', { class: 'small muted', style: 'margin-bottom:10px' },
+      'Best-effort extraction from audit entries: commands blocked by policy tool rules, and commands that failed with network errors. ' +
+      'Egress denials inside a sandbox are enforced at its network stack and are not individually logged, so this view does not claim to be a full request log — allowed traffic is invisible here.'),
+  );
+  if (!topEgress.length) {
+    egressPanel.appendChild(h('div', { class: 'empty-state' }, 'No blocked or network-failed commands in this window.'));
+  } else {
+    const max = topEgress[0][1].count;
+    egressPanel.appendChild(h('table', { class: 'table' },
+      h('thead', {}, h('tr', {},
+        h('th', {}, '#'), h('th', {}, 'Domain'), h('th', {}, 'Signals'), h('th', {}, 'Kind'), h('th', {}, 'Sandboxes'), h('th', {}, 'Last seen'))),
+      h('tbody', {}, topEgress.map(([dom, g], i) => h('tr', {
+        style: 'cursor:pointer',
+        onclick: () => { usageState.drill = { kind: 'domain', value: dom }; renderUsageBody(); },
+      },
+        h('td', { class: 'faint' }, String(i + 1)),
+        h('td', {}, h('span', { class: 'inline-code' }, esc(dom))),
+        h('td', {}, h('div', { class: 'flex', style: 'align-items:center;gap:8px' },
+          h('span', {}, String(g.count)),
+          h('div', { style: 'flex:1;max-width:120px;height:6px;background:var(--bg-3);border-radius:3px' },
+            h('div', { style: `height:6px;border-radius:3px;background:var(--red);opacity:.7;width:${Math.max(4, Math.round((g.count / max) * 100))}%` })))),
+        h('td', {}, h('span', { class: g.blocked ? 'pill danger' : 'pill warn' }, g.blocked ? 'policy-blocked' : 'network-failed')),
+        h('td', { class: 'small muted' }, [...g.sandboxes].join(', ')),
+        h('td', { class: 'nowrap faint' }, timeAgo(new Date(g.last).toISOString())),
+      ))),
+    ));
+  }
+  body.appendChild(egressPanel);
+}
+
+function renderUsageDrill(entries, windowMs) {
+  const { kind, value } = usageState.drill;
+  const cutoff = Date.now() - windowMs;
+  const match = (e) => {
+    if (windowMs !== Infinity && new Date(e.ts).getTime() < cutoff) return false;
+    if (!/^exec (in|blocked in) \S+$/.test(e.action)) return false;
+    const cmd = /^exec blocked in /.test(e.action)
+      ? String((e.args || [])[1] || '')
+      : (execCommandFromEntry(e) || '');
+    if (kind === 'tool') return normToolName(cmd) === value;
+    return extractDomains(cmd).includes(value);
+  };
+  const rows = entries.filter(match).slice(0, 100);
+  return h('div', { class: 'panel', style: 'margin-bottom:12px' },
+    h('div', { class: 'panel-title' },
+      `Audit entries: ${kind === 'tool' ? 'command' : 'domain'} ${value}`,
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn ghost sm', onclick: () => { usageState.drill = null; renderUsageBody(); } }, 'Clear')),
+    rows.length
+      ? h('table', { class: 'table' },
+          h('thead', {}, h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Result'), h('th', {}, 'Action'), h('th', {}, 'Detail'))),
+          h('tbody', {}, rows.map((e) => h('tr', {},
+            h('td', { class: 'nowrap faint' }, timeHM(new Date(e.ts))),
+            h('td', {}, e.ok ? h('span', { class: 'pill running' }, 'ok')
+              : /blocked/i.test(e.action) ? h('span', { class: 'pill danger' }, 'blocked')
+              : h('span', { class: 'pill crashed' }, `exit ${e.exitCode ?? '?'}`)),
+            h('td', { class: 'mono small' }, esc(e.action)),
+            h('td', { class: 'mono small audit-args', title: esc(String(e.stderr || '')) }, esc((e.args || []).join(' '))),
+          ))),
+        )
+      : h('div', { class: 'empty-state' }, 'No matching entries.'),
+  );
+}
 
 function codeBlock(text) {
   return h('div', { class: 'code-block' }, text);
@@ -2700,6 +2940,10 @@ function renderTourStep() {
 
 function nextTourStep() { if (tourState && tourState.i < tourState.steps.length - 1) { tourState.i++; renderTourStep(); } else stopTour(); }
 function prevTourStep() { if (tourState && tourState.i > 0) { tourState.i--; renderTourStep(); } }
+
+// ================================================================
+//  Guides — static in-app runbook (no external fetches)
+// ================================================================
 
 function renderGuides(main) {
   main.appendChild(viewHeader('Guides', 'practical runbook for this UI & microsandbox'));

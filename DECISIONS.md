@@ -452,3 +452,11 @@ end-to-end: **host-side operational telemetry export**.
   payload inspected: valid OTLP JSON, 9 metric series, correct resource/scope
   attributes and timeUnixNano; ECONNREFUSED path surfaces in the UI error
   callout; config defaults restored afterwards.
+## Usage & egress analytics (items 5+6, combined view)
+
+The coordinator allowed items 5 and 6 to ship as one view if small enough; they share the window selector, drill-down pattern and data source, so they landed together as **Usage & egress** under the new Insights nav group (next to Telemetry, new bar-chart icon).
+
+- **Top tools**: derived purely from the audit log — entries with action `exec in <name>`; the guest command is parsed back out of the server-stored args (tokens after `--`, unwrapping `sh -c`) and normalised to the basename of its first token. Ranks by count with a bar, sandbox list, fail count and last-used; rows drill down to the underlying audit entries.
+- **Top egress domains**: best-effort extraction from two honest signals — (1) commands blocked by tool policy rules (`exec blocked in <name>`) and (2) failed execs whose stderr matches network-failure patterns. Domains come from URL matches plus hostname-looking bare tokens (file-like TLDs filtered out). The view states plainly that egress denials are enforced inside the sandbox network stack and are **not individually logged**, allowed traffic is invisible — this is not a full request log.
+- **Data source**: the existing in-memory `state.auditEntries` (last 500 audit entries via `/api/audit`); no new persistence. `pollAudit` was generalised so the 10s audit poll also refreshes this view (it previously hard-returned unless the Logs view was active).
+- **Nav placement**: Insights group, because the data is operational analytics rather than governance configuration; noted per the coordinator's request to record the decision.
