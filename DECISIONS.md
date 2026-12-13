@@ -635,3 +635,10 @@ can never take the server down at boot.
 - Audited as `save sandbox template` / `delete sandbox template` (name + image only — no secrets can be in a template since credentials are registry-side, not per-create).
 - UI: a Templates row in the New sandbox slideover — dropdown applies a template to the form (image, limits, security, network/policy; policy binding preferred when it exists), plus a name field with Save as template and a confirm-gated Delete for the selected template. Templates never auto-create sandboxes; they only prefill, so the user still reviews before booting.
 - Bug found during browser verification: `confirmAction(btn, …)` toggles armed state when *called*, so calling it at build time armed the Delete button once instead of wiring a click handler — wrapped in a click listener. Verified end-to-end in the browser: save → appears in dropdown → apply fills the form → delete (two-click confirm) removes it.
+
+## Quotas view (gap list item 5)
+
+- New **Insights > Quotas** view: configured resource limits vs live usage per sandbox. Limits come from the live microVM config (`msb inspect --format json` → `config.resources`: cpus/max_cpus/memory_mib/max_memory_mib) — the actually enforced values, not policy intent — with CPU/memory usage bars from `msb metrics` (10s refresh) and a fleet summary strip over running sandboxes. A "Limits from" column shows the bound policy id or "create-time flags".
+- Honest states, as specified: stopped/crashed sandboxes say "not reported while stopped" (msb only exposes metrics for running ones), and missing inspect fields render "not reported by msb" rather than guesses. Inspect results are cached per sandbox for 60s so the 10s refresh doesn't shell out per row every tick (stale cache is served on transient failure).
+- Placement: Insights group next to Usage & egress — it is usage analytics, not policy definition; the policy binding is shown as a cross-link instead.
+- Client-only: reuses existing /inspect and /metrics endpoints; new small .quota-bar CSS with green/yellow/red thresholds (75%/90%). Verified in the browser against a running sandbox and a deliberately stopped one.

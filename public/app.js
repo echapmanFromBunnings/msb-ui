@@ -417,6 +417,7 @@ const GOV_VIEWS = [
 const INSIGHT_VIEWS = [
   { id: 'telemetry', label: 'Telemetry', icon: 'pulse' },
   { id: 'usage', label: 'Usage & egress', icon: 'chart' },
+  { id: 'quotas', label: 'Quotas', icon: 'chart' },
 ];
 
 // Help section: onboarding, runbooks, FAQ — grouped under one nav label.
@@ -487,6 +488,7 @@ function setView(view) {
   else if (view === 'logs') renderLogs(main);
   else if (view === 'telemetry') renderTelemetry(main);
   else if (view === 'usage') renderUsage(main);
+  else if (view === 'quotas') renderQuotas(main);
   else if (view === 'getstarted') renderGetStarted(main);
   else if (view === 'guides') renderGuides(main);
   else if (view === 'faq') renderFaq(main);
@@ -3399,6 +3401,151 @@ function guideToc(items) {
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } }, label),
   ));
+}
+
+// ================================================================
+//  Quotas view (configured limits vs live usage)
+// ================================================================
+
+// inspect costs a CLI call per sandbox; cache the resource config briefly.
+const quotaInspectCache = {}; // name -> { resources, ts }
+const QUOTA_CFG_TTL = 60000;
+
+async function getQuotaConfig(name) {
+  const hit = quotaInspectCache[name];
+  if (hit && Date.now() - hit.ts < QUOTA_CFG_TTL) return hit.resources;
+  try {
+    const d = await api(`/api/sandboxes/${encodeURIComponent(name)}/inspect`);
+    const resources = d.inspect?.config?.resources || null;
+    quotaInspectCache[name] = { resources, ts: Date.now() };
+    return resources;
+  } catch {
+    if (hit) return hit.resources; // stale is better than nothing
+    return null;
+  }
+}
+
+function fmtMemMib(mib) {
+  if (mib == null) return null;
+  return mib >= 1024 ? `${(mib / 1024).toFixed(mib % 1024 ? 1 : 0)} GiB` : `${mib} MiB`;
+}
+
+function quotaBar(usedFrac, label) {
+  const frac = usedFrac == null || !isFinite(usedFrac) ? null : Math.max(0, usedFrac);
+  const pct = frac == null ? 0 : Math.min(100, frac * 100);
+  const cls = frac == null ? '' : pct >= 90 ? ' danger' : pct >= 75 ? ' warn' : '';
+  return h('div', { class: 'quota-cell' },
+    h('div', { class: 'quota-bar' + cls }, h('div', { class: 'quota-fill' + cls, style: `width:${pct.toFixed(1)}%` })),
+    h('span', { class: 'quota-label muted small' }, label),
+  );
+}
+
+function renderQuotas(main) {
+  main.appendChild(viewHeader('Quotas', 'configured resource limits vs live usage',
+    h('button', { class: 'btn', onclick: () => refreshQuotas() }, icon('refresh'), 'Refresh'),
+  ));
+  main.appendChild(h('div', { class: 'msg info small', style: 'margin-bottom:12px' },
+    'Limits are read from the live microVM config (', h('span', { class: 'mono' }, 'msb inspect'),
+    ') — the real enforced values, not just what a policy intended. Usage comes from ',
+    h('span', { class: 'mono' }, 'msb metrics'),
+    ' for running sandboxes; stopped and crashed sandboxes report no usage because msb only exposes metrics for running ones.',
+  ));
+  main.appendChild(h('div', { id: 'quota-body' }));
+  refreshQuotas();
+  viewTimer = setInterval(refreshQuotas, 10000);
+}
+
+async function refreshQuotas() {
+  const wrap = $('#quota-body');
+  if (!wrap) return; // view switched away
+  const list = state.sandboxes || [];
+  if (!list.length) {
+    wrap.innerHTML = '';
+    wrap.appendChild(h('div', { class: 'empty' },
+      h('div', { class: 'big' }, '◻'),
+      'No sandboxes yet. Create one to see its configured limits and live usage side by side.',
+    ));
+    return;
+  }
+
+  // Gather per-sandbox config + (for running) live metrics in parallel.
+  const rows = await Promise.all(list.map(async (sb) => {
+    const name = sbName(sb);
+    const running = isRunning(sb);
+    const [resources, metricsD] = await Promise.all([
+      getQuotaConfig(name),
+      running ? api(`/api/sandboxes/${encodeURIComponent(name)}/metrics`).then((d) => d.metrics).catch(() => null) : Promise.resolve(null),
+    ]);
+    return { sb, name, running, resources, metrics: metricsD };
+  }));
+
+  // Fleet summary strip (running sandboxes only — honest about scope).
+  const runningRows = rows.filter((r) => r.running && r.metrics);
+  const totLimitMib = runningRows.reduce((a, r) => a + (num(r.metrics.memory_limit_bytes) || 0) / 1048576, 0);
+  const totUsedMib = runningRows.reduce((a, r) => a + (num(r.metrics.memory_bytes) || 0) / 1048576, 0);
+  const totCpus = runningRows.reduce((a, r) => a + (num(r.resources?.cpus) || num(r.metrics.cpus) || 0), 0);
+  wrap.innerHTML = '';
+  wrap.appendChild(h('div', { class: 'card-grid dash-grid', style: 'margin-bottom:12px' },
+    h('div', { class: 'card' },
+      h('div', { class: 'label' }, 'Memory (running)'),
+      h('div', { class: 'value' }, runningRows.length ? `${fmtMemMib(Math.round(totUsedMib))} / ${fmtMemMib(Math.round(totLimitMib))}` : '—'),
+      quotaBar(totLimitMib ? totUsedMib / totLimitMib : null, runningRows.length ? `${Math.round(totLimitMib ? (totUsedMib / totLimitMib) * 100 : 0)}% of configured` : 'no running sandboxes'),
+    ),
+    h('div', { class: 'card' },
+      h('div', { class: 'label' }, 'vCPUs (running)'),
+      h('div', { class: 'value' }, runningRows.length ? String(totCpus) : '—'),
+      h('div', { class: 'hint' }, runningRows.length ? `across ${runningRows.length} running sandbox${runningRows.length === 1 ? '' : 'es'}` : 'start a sandbox to see totals'),
+    ),
+  ));
+
+  const table = h('table', { class: 'table' });
+  table.appendChild(h('thead', {}, h('tr', {},
+    h('th', {}, 'Sandbox'),
+    h('th', {}, 'vCPU'),
+    h('th', { style: 'min-width:160px' }, 'CPU usage'),
+    h('th', {}, 'Memory limit'),
+    h('th', { style: 'min-width:200px' }, 'Memory usage'),
+    h('th', {}, 'Limits from'),
+  )));
+  const tbody = h('tbody');
+  for (const { sb, name, running, resources, metrics } of rows) {
+    const cfgCpus = resources ? num(resources.cpus) : null;
+    const maxCpus = resources ? num(resources.max_cpus) : null;
+    const cfgMemMib = resources ? num(resources.memory_mib) : null;
+    const maxMemMib = resources ? num(resources.max_memory_mib) : null;
+    const memUsed = metrics ? num(metrics.memory_bytes) : null;
+    const memLimit = metrics ? (num(metrics.memory_limit_bytes) != null ? num(metrics.memory_limit_bytes) / 1048576 : cfgMemMib) : null;
+    const cpuPct = metrics ? num(metrics.cpu_percent) : null;
+    const binding = state.bindings && state.bindings[name];
+    tbody.appendChild(h('tr', {},
+      h('td', {},
+        h('a', { href: '#', onclick: (e) => { e.preventDefault(); openDrawer(name, 'overview'); } }, esc(name)),
+        h('div', {}, statusPill(sbStatus(sb))),
+      ),
+      h('td', {},
+        cfgCpus != null ? h('span', { class: 'mono' }, `${cfgCpus}${maxCpus != null && maxCpus !== cfgCpus ? ` (max ${maxCpus})` : ''}`) : h('span', { class: 'faint' }, 'not reported by msb'),
+      ),
+      h('td', {}, running && cpuPct != null
+        ? quotaBar(cpuPct / 100, `${cpuPct.toFixed(1)}% of ${cfgCpus != null ? cfgCpus + ' vCPU' : 'limit'}`)
+        : h('span', { class: 'faint small' }, running ? 'no metrics yet' : 'not reported while stopped'),
+      ),
+      h('td', {},
+        cfgMemMib != null
+          ? h('span', { class: 'mono' }, `${fmtMemMib(cfgMemMib)}${maxMemMib != null && maxMemMib !== cfgMemMib ? ` (max ${fmtMemMib(maxMemMib)})` : ''}`)
+          : h('span', { class: 'faint' }, 'not reported by msb'),
+      ),
+      h('td', {}, running && memUsed != null && memLimit
+        ? quotaBar(memUsed / memLimit, `${fmtBytes(memUsed)} / ${fmtBytes(memLimit * 1048576)}`)
+        : h('span', { class: 'faint small' }, running ? 'no metrics yet' : 'not reported while stopped'),
+      ),
+      h('td', {}, binding
+        ? h('a', { href: '#', class: 'small', onclick: (e) => { e.preventDefault(); setView('policies'); } }, esc(binding.policyId))
+        : h('span', { class: 'muted small' }, 'create-time flags'),
+      ),
+    ));
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(h('div', { class: 'panel' }, table));
 }
 
 // ================================================================
