@@ -3407,22 +3407,36 @@ function guideToc(items) {
 //  Quotas view (configured limits vs live usage)
 // ================================================================
 
-// inspect costs a CLI call per sandbox; cache the resource config briefly.
-const quotaInspectCache = {}; // name -> { resources, ts }
+// inspect costs a CLI call per sandbox; cache the resource config + storage briefly.
+const quotaInspectCache = {}; // name -> { resources, storage, ts }
 const QUOTA_CFG_TTL = 60000;
 
-async function getQuotaConfig(name) {
+async function getQuotaCache(name) {
   const hit = quotaInspectCache[name];
-  if (hit && Date.now() - hit.ts < QUOTA_CFG_TTL) return hit.resources;
+  if (hit && Date.now() - hit.ts < QUOTA_CFG_TTL) return hit;
   try {
     const d = await api(`/api/sandboxes/${encodeURIComponent(name)}/inspect`);
-    const resources = d.inspect?.config?.resources || null;
-    quotaInspectCache[name] = { resources, ts: Date.now() };
-    return resources;
+    const entry = { resources: d.inspect?.config?.resources || null, storage: d.inspect?.storage || null, ts: Date.now() };
+    quotaInspectCache[name] = entry;
+    return entry;
   } catch {
-    if (hit) return hit.resources; // stale is better than nothing
-    return null;
+    if (hit) return hit; // stale is better than nothing
+    return { resources: null, storage: null };
   }
+}
+
+function getQuotaConfig(name) {
+  return getQuotaCache(name).then((e) => e.resources);
+}
+
+function fmtDuration(secs) {
+  if (secs == null || !isFinite(secs)) return null;
+  const s = Math.floor(secs);
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s % 60}s`;
+  return `${s}s`;
 }
 
 function fmtMemMib(mib) {
@@ -3448,7 +3462,9 @@ function renderQuotas(main) {
     'Limits are read from the live microVM config (', h('span', { class: 'mono' }, 'msb inspect'),
     ') — the real enforced values, not just what a policy intended. Usage comes from ',
     h('span', { class: 'mono' }, 'msb metrics'),
-    ' for running sandboxes; stopped and crashed sandboxes report no usage because msb only exposes metrics for running ones.',
+    ' for running sandboxes; stopped and crashed sandboxes report no usage because msb only exposes metrics for running ones. ',
+    'Uptime is the current run only — msb keeps no restart history, so cumulative uptime cannot be computed honestly. ',
+    'Disk is the logical size of each sandbox\u2019s persisted directory (retained after stop).',
   ));
   main.appendChild(h('div', { id: 'quota-body' }));
   refreshQuotas();
@@ -3472,11 +3488,11 @@ async function refreshQuotas() {
   const rows = await Promise.all(list.map(async (sb) => {
     const name = sbName(sb);
     const running = isRunning(sb);
-    const [resources, metricsD] = await Promise.all([
-      getQuotaConfig(name),
+    const [qc, metricsD] = await Promise.all([
+      getQuotaCache(name),
       running ? api(`/api/sandboxes/${encodeURIComponent(name)}/metrics`).then((d) => d.metrics).catch(() => null) : Promise.resolve(null),
     ]);
-    return { sb, name, running, resources, metrics: metricsD };
+    return { sb, name, running, resources: qc.resources, storage: qc.storage, metrics: metricsD };
   }));
 
   // Fleet summary strip (running sandboxes only — honest about scope).
@@ -3484,6 +3500,16 @@ async function refreshQuotas() {
   const totLimitMib = runningRows.reduce((a, r) => a + (num(r.metrics.memory_limit_bytes) || 0) / 1048576, 0);
   const totUsedMib = runningRows.reduce((a, r) => a + (num(r.metrics.memory_bytes) || 0) / 1048576, 0);
   const totCpus = runningRows.reduce((a, r) => a + (num(r.resources?.cpus) || num(r.metrics.cpus) || 0), 0);
+  // Disk footprint: logical bytes of each sandbox's persisted directory (reported for
+  // stopped/crashed too — data is retained) + deduped image-cache bytes.
+  const seenDig = new Set(); let imgBytes = 0;
+  for (const im of state.images || []) {
+    const dig = pick(im, 'digest');
+    if (dig && seenDig.has(dig)) continue;
+    if (dig) seenDig.add(dig);
+    imgBytes += Number(pick(im, 'size_bytes')) || 0;
+  }
+  const sbDisk = rows.reduce((a, r) => a + (num(r.storage?.logical_bytes) || 0), 0);
   wrap.innerHTML = '';
   wrap.appendChild(h('div', { class: 'card-grid dash-grid', style: 'margin-bottom:12px' },
     h('div', { class: 'card' },
@@ -3496,6 +3522,16 @@ async function refreshQuotas() {
       h('div', { class: 'value' }, runningRows.length ? String(totCpus) : '—'),
       h('div', { class: 'hint' }, runningRows.length ? `across ${runningRows.length} running sandbox${runningRows.length === 1 ? '' : 'es'}` : 'start a sandbox to see totals'),
     ),
+    h('div', { class: 'card' },
+      h('div', { class: 'label' }, 'Sandbox disk'),
+      h('div', { class: 'value' }, fmtBytes(sbDisk)),
+      h('div', { class: 'hint' }, 'logical size of persisted sandbox dirs (retained after stop)'),
+    ),
+    h('div', { class: 'card' },
+      h('div', { class: 'label' }, 'Image cache'),
+      h('div', { class: 'value' }, fmtBytes(imgBytes)),
+      h('div', { class: 'hint' }, `${(state.images || []).length} image${(state.images || []).length === 1 ? '' : 's'}, deduped by digest`),
+    ),
   ));
 
   const table = h('table', { class: 'table' });
@@ -3505,10 +3541,12 @@ async function refreshQuotas() {
     h('th', { style: 'min-width:160px' }, 'CPU usage'),
     h('th', {}, 'Memory limit'),
     h('th', { style: 'min-width:200px' }, 'Memory usage'),
+    h('th', {}, 'Uptime'),
+    h('th', {}, 'Disk'),
     h('th', {}, 'Limits from'),
   )));
   const tbody = h('tbody');
-  for (const { sb, name, running, resources, metrics } of rows) {
+  for (const { sb, name, running, resources, storage, metrics } of rows) {
     const cfgCpus = resources ? num(resources.cpus) : null;
     const maxCpus = resources ? num(resources.max_cpus) : null;
     const cfgMemMib = resources ? num(resources.memory_mib) : null;
@@ -3517,6 +3555,8 @@ async function refreshQuotas() {
     const memLimit = metrics ? (num(metrics.memory_limit_bytes) != null ? num(metrics.memory_limit_bytes) / 1048576 : cfgMemMib) : null;
     const cpuPct = metrics ? num(metrics.cpu_percent) : null;
     const binding = state.bindings && state.bindings[name];
+    const upSecs = running && metrics ? num(metrics.uptime_secs) : null;
+    const diskBytes = num(storage?.logical_bytes);
     tbody.appendChild(h('tr', {},
       h('td', {},
         h('a', { href: '#', onclick: (e) => { e.preventDefault(); openDrawer(name, 'overview'); } }, esc(name)),
@@ -3537,6 +3577,14 @@ async function refreshQuotas() {
       h('td', {}, running && memUsed != null && memLimit
         ? quotaBar(memUsed / memLimit, `${fmtBytes(memUsed)} / ${fmtBytes(memLimit * 1048576)}`)
         : h('span', { class: 'faint small' }, running ? 'no metrics yet' : 'not reported while stopped'),
+      ),
+      h('td', {}, upSecs != null
+        ? h('span', { class: 'mono', title: 'current run uptime (msb metrics uptime_secs)' }, fmtDuration(upSecs) || '—')
+        : h('span', { class: 'faint small', title: 'msb only reports uptime for running sandboxes' }, 'not reported'),
+      ),
+      h('td', {}, diskBytes != null
+        ? h('span', { class: 'mono', title: 'logical size of the persisted sandbox directory' }, fmtBytes(diskBytes))
+        : h('span', { class: 'faint small' }, 'not reported'),
       ),
       h('td', {}, binding
         ? h('a', { href: '#', class: 'small', onclick: (e) => { e.preventDefault(); setView('policies'); } }, esc(binding.policyId))

@@ -657,3 +657,18 @@ can never take the server down at boot.
   persisted so the choice sticks even if the OS setting changes later.
 - Verified in browser: toggle flips all surfaces instantly, choice survives reload,
   and system preference is honoured when nothing is saved.
+## Uptime & storage stats (Quotas view)
+
+- Added `Uptime` and `Disk` columns to the Quotas table. Uptime is the live
+  `uptime_secs` from msb metrics (current run only) — msb keeps no restart history,
+  so cumulative uptime is deliberately NOT faked; stopped/crashed rows say
+  "not reported". Disk uses `msb inspect`'s `storage.logical_bytes` (logical size
+  of the persisted sandbox directory, available even when stopped since data is
+  retained), with tooltips explaining the provenance.
+- Fleet strip gained two cards: "Sandbox disk" (sum of logical bytes across all
+  sandboxes) and "Image cache" (deduped-by-digest sum of image size_bytes — msb's
+  image ls reports sizes). Snapshot per-checkpoint sizes are already shown in the
+  Snapshots view when the CLI reports them; fleet-wide snapshot totals are not
+  aggregated (would require expanding every checkpoint group).
+- The inspect cache (quotaInspectCache) now caches storage alongside resources, so
+  the new columns cost no extra CLI calls.
