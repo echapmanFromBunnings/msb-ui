@@ -594,6 +594,10 @@ async function loadDashExtras(force) {
     renderRecentActivity();
     renderDashCards();
   } catch { /* audit is a nice-to-have on the dashboard */ }
+  try {
+    state.versionInfo = await api('/api/version');
+    renderHostStrip();
+  } catch { /* version awareness is a nice-to-have */ }
 }
 
 function renderHostStrip() {
@@ -611,10 +615,22 @@ function renderHostStrip() {
   if (d.doctor) chips.push(pill(d.doctor.ok === null ? 'doctor unavailable' : d.doctor.ok ? 'host ready' : 'doctor warnings', d.doctor.ok === true ? 'running' : d.doctor.ok === false ? 'warn' : 'stopped'));
   chips.push(pill(`${d.host.platform} ${d.host.release} · ${d.host.arch}`));
   chips.push(pill(`node ${d.host.node}`));
+  const v = state.versionInfo;
+  if (v && v.updateAvailable === true) {
+    const label = `update available: ${v.current} → ${v.latest}`;
+    const el2 = v.latestUrl
+      ? h('a', { class: 'pill warn', style: 'text-decoration:none', href: esc(v.latestUrl), target: '_blank', rel: 'noopener', title: 'Open the release on GitHub' }, label)
+      : pill(label, 'warn');
+    el2.title = 'msb update available — open the release page';
+    chips.push(el2);
+  } else if (v && v.latest && !v.current) {
+    chips.push(pill(`latest msb: ${v.latest}`));
+  }
   el.appendChild(h('div', { class: 'flex wrap' }, chips));
   const warnLines = ((d.doctor && d.doctor.checks) || []).filter((l) => /^warn:/.test(l));
   if (warnLines.length) {
-    el.appendChild(h('div', { class: 'faint small', style: 'margin-top:8px' }, warnLines.join('  ·  ')));
+    const extra = v && v.note ? `  ·  ${v.note}` : '';
+    el.appendChild(h('div', { class: 'faint small', style: 'margin-top:8px' }, warnLines.join('  ·  ') + extra));
   }
 }
 

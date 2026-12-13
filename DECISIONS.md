@@ -534,3 +534,15 @@ Most of this already existed (capture from Snapshots view + drawer, restore, rem
   stderr on failure) in a console block, plus elapsed time on success. The
   server includes stdout/stderr in the pull error body so failures are
   diagnosable without terminal access — previously the CLI output was dropped.
+## Update awareness for the msb CLI (gap item 4)
+
+- New `GET /api/version` checks the GitHub releases API for the latest
+  microsandbox release and compares it to the installed version. Cached 6 h
+  server-side; a 6 s AbortController timeout and any fetch/parse failure
+  degrade to `note` text instead of failing the dashboard (offline-friendly).
+- Version comparison is numeric-component semver; anything unparseable yields
+  `updateAvailable: null` rather than a wrong banner.
+- The dashboard host strip gains an `update available: X -> Y` chip (warn
+  pill, links to the release page) only when an update actually exists; when
+  up to date nothing is shown — no version noise. Checked live: 0.8.5 =
+  latest, chip absent; simulated newer version renders the chip correctly.

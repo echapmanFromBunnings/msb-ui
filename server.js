@@ -225,6 +225,65 @@ route('GET', /^\/api\/host$/, async (req, res, m, url) => {
   sendJson(res, 200, data);
 });
 
+// GET /api/version — update awareness for the msb CLI.
+// Checks the GitHub releases API for the latest microsandbox release, cached
+// for 6 hours. Offline / rate-limited / blocked calls degrade to
+// { available: null } with a reason rather than failing the dashboard.
+ const VERSION_CHECK_TTL = 6 * 60 * 60e3;
+let versionCache = null;
+route('GET', /^\/api\/version$/, async (req, res, m, url) => {
+  const force = url.searchParams.get('force') === '1';
+  if (!force && versionCache && Date.now() - versionCache.ts < VERSION_CHECK_TTL) {
+    return sendJson(res, 200, versionCache.data);
+  }
+  const current = (hostCache && hostCache.data && hostCache.data.msb && hostCache.data.msb.version)
+    || (await msb.probe().catch(() => null) || {}).version
+    || null;
+  const data = { current, latest: null, updateAvailable: null, checkedAt: new Date().toISOString(), note: null };
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    const r = await fetch('https://api.github.com/repos/superradcompany/microsandbox/releases/latest', {
+      headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'msb-ui' },
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (!r.ok) {
+      data.note = `GitHub API responded ${r.status}`;
+    } else {
+      const rel = await r.json();
+      const latest = String(rel.tag_name || '').replace(/^v/i, '').trim();
+      if (latest) {
+        data.latest = latest;
+        data.latestUrl = rel.html_url || null;
+        data.publishedAt = rel.published_at || null;
+        if (current) {
+          // simple semver compare on numeric components; anything unparseable
+          // degrades to "unknown" rather than a wrong update banner
+          const cmp = (a, b) => {
+            const pa = String(a).split(/[.\-+]/).map(Number);
+            const pb = String(b).split(/[.\-+]/).map(Number);
+            for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+              const d = (pb[i] || 0) - (pa[i] || 0);
+              if (d) return d;
+            }
+            return 0;
+          };
+          const c = cmp(current, latest);
+          data.updateAvailable = Number.isNaN(c) ? null : c > 0;
+          if (Number.isNaN(c)) data.note = 'could not parse versions for comparison';
+        }
+      } else {
+        data.note = 'release had no tag_name';
+      }
+    }
+  } catch (e) {
+    data.note = e && e.name === 'AbortError' ? 'GitHub API check timed out' : `update check failed: ${e.message}`;
+  }
+  versionCache = { ts: Date.now(), data };
+  sendJson(res, 200, data);
+});
+
 // GET /api/sandboxes — list sandboxes
 route('GET', /^\/api\/sandboxes$/, async (req, res) => {
   const r = await msb.runMsbJson(['ls'], { timeoutMs: 20000 });
