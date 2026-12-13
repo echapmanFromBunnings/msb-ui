@@ -184,3 +184,23 @@ the fix up.
 495 px (215 px when the drawer narrowed the column), drawer metrics canvases
 held 256 px each, `documentElement.scrollWidth` stayed at viewport width, and
 the drawer body never scrolled horizontally (scrollWidth == clientWidth == 559).
+
+## Fix: Policies "Refresh" duplicated the screen
+
+**Symptom:** clicking Refresh on the Policies view appended another full copy
+of the screen beneath the existing one (verified in-browser: 2 headers before,
+3 after one click).
+
+**Root cause:** the Policies Refresh handler re-invoked `renderPolicies(\#main)`
+directly, but that function only *appends* to `\#main` — only `setView()`
+clears it first. The policy save handler had the same pattern. Images and
+Snapshots were already safe (their Refresh handlers go through `setView`),
+and Sandboxes/Security refresh handlers only re-poll without re-rendering.
+
+**Fix (public/app.js):** both Policies call sites (Refresh button and the
+post-save re-render) now call `setView('policies')` instead of
+`renderPolicies(\#main)`.
+
+**Verified live:** three consecutive Refresh clicks on Policies left exactly
+one view header; Images refresh spot-checked likewise; page-level duplication
+eliminated. Committed and pushed to main.

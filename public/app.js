@@ -877,7 +877,7 @@ function egressSummary(p) {
 
 function renderPolicies(main) {
   main.appendChild(viewHeader('Policies', 'reusable rule sets applied at sandbox creation',
-    h('button', { class: 'btn', onclick: () => { pollPolicies().then(() => renderPolicies($('#main'))); } }, icon('refresh'), 'Refresh'),
+    h('button', { class: 'btn', onclick: () => { pollPolicies().then(() => setView('policies')); } }, icon('refresh'), 'Refresh'),
     h('button', { class: 'btn primary', onclick: () => openPolicySlideOver() }, 'New policy'),
   ));
 
@@ -1041,7 +1041,7 @@ function openPolicySlideOver(existing = null) {
       pushEvent(`UI: ${isEdit ? 'updated' : 'created'} policy ${esc(isEdit ? p.id : body.id)}`, 'info');
       sov.classList.add('hidden');
       await pollPolicies();
-      if (state.view === 'policies') renderPolicies($('#main'));
+      if (state.view === 'policies') setView('policies');
     } catch (e) {
       msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
     } finally { setBusy(btn, false); }
