@@ -274,6 +274,7 @@ textarea.input { resize: vertical; min-height: 60px; }
 
 /* ---------------- security posture + logs & alerts ---------------- */
 .posture-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.posture-grid > * { min-width: 0; }
 @media (max-width: 900px) { .posture-grid { grid-template-columns: 1fr; } }
 
 .alert { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--border); margin-bottom: 8px; background: var(--bg-2); }
@@ -312,7 +313,7 @@ textarea.input { resize: vertical; min-height: 60px; }
 .kv dd { margin: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--fs-sm); }
 
 /* flag row (security findings) */
-.finding { display: flex; gap: 10px; padding: 8px 10px; border-radius: var(--radius); border: 1px solid var(--border); margin-bottom: 6px; font-size: var(--fs-sm); align-items: flex-start; }
+.finding { display: flex; gap: 10px; padding: 8px 10px; border-radius: var(--radius); border: 1px solid var(--border); margin-bottom: 6px; font-size: var(--fs-sm); align-items: center; flex-wrap: wrap; }
 .finding.warn { border-color: rgba(210,153,34,0.4); background: var(--yellow-bg); }
 .finding.danger { border-color: rgba(248,81,73,0.4); background: var(--red-bg); }
 .finding.ok-f { border-color: rgba(63,185,80,0.3); background: var(--green-bg); }

@@ -639,7 +639,7 @@ function renderDashCards() {
   const alerts24 = last24.filter((e) => !e.ok || /blocked/i.test(e.action || '')).length;
   el.innerHTML = '';
   el.appendChild(statCard('Sandboxes', sbs.length, `${running} running · ${stopped} stopped${crashed ? ` · ${crashed} crashed` : other ? ` · ${other} other` : ''}`, () => setView('sandboxes')));
-  el.appendChild(statCard('Alerts (24h)', alerts24, 'failures & policy blocks', () => setView('logs')));
+  el.appendChild(statCard('Alerts (24h)', alerts24, 'failures & policy blocks', () => openLogs({ result: 'failed', window: '24h' })));
   el.appendChild(statCard('CPU (running)', last && last.cpu != null ? last.cpu.toFixed(0) + '%' : '—', 'total across sandboxes'));
   el.appendChild(statCard('Memory (running)', last && last.mem != null ? fmtBytes(last.mem) : '—', last && last.memLimit ? `of ${fmtBytes(last.memLimit)} allocated` : ''));
   el.appendChild(statCard('Images', state.images.length, `${fmtBytes(uniqueBytes)} on disk (deduped)`));
@@ -1524,8 +1524,10 @@ function renderSecurity(main) {
         h('strong', {}, 'This UI adds'),
         h('ul', {},
           h('li', {}, 'Loopback-only API — the server binds to 127.0.0.1 and nothing else.'),
-          h('li', {}, 'An append-only audit log of every mutating CLI call (see Logs & Alerts).'),
+          h('li', {}, 'An append-only audit trail of every mutating CLI call and every Console exec (results, exit codes and blocked attempts; sensitive arguments redacted) — see Logs & Alerts.'),
           h('li', {}, 'Credential hygiene — registry passwords go over stdin into the OS credential store, are redacted from the audit log, and never enter guests.'),
+          h('li', {}, 'Opt-in telemetry — metrics can be forwarded to your own OTLP receiver (Telemetry view). It is off by default and receiver auth headers are never logged.'),
+          h('li', {}, 'Sandbox hygiene — crashed or stuck sandboxes are surfaced with a one-click clean-up instead of lingering silently.'),
         ),
       ),
       h('div', { class: 'callout warn', style: 'margin:0' },
@@ -1586,6 +1588,15 @@ async function renderSecAlerts() {
   }
   let nets = {};
   try { nets = (await api('/api/net-policies'))?.policies || {}; } catch { /* ignore */ }
+  // blocked-exec counts per sandbox, derived from the audit log (7-day window)
+  let blockedBy = {};
+  try {
+    const entries = (await api('/api/audit?limit=500'))?.entries || [];
+    for (const e of entries) {
+      const m = /^exec blocked in (\S+)/.exec(e.action || '');
+      if (m && Date.now() - new Date(e.ts).getTime() < 7 * 86400e3) blockedBy[m[1]] = (blockedBy[m[1]] || 0) + 1;
+    }
+  } catch { /* ignore */ }
   for (const sb of rows) {
     const name = sbName(sb);
     const status = sbStatus(sb);
@@ -1593,6 +1604,7 @@ async function renderSecAlerts() {
     const bind = state.bindings && state.bindings[name];
     const pol = bind && state.policies && state.policies[bind.policyId];
     const pill = statusPill(status);
+    const blocked = blockedBy[name];
     // stored intent beats bound policy for display; bound policy beats blanket "open"
     let egressEl;
     if (np && np.mode === 'deny') egressEl = h('span', { class: 'pill danger', title: 'Stored per-sandbox egress intent' }, 'network off');
@@ -1603,6 +1615,7 @@ async function renderSecAlerts() {
       h('a', { href: '#', onclick: (e) => { e.preventDefault(); openDrawer(name, 'security'); }, class: 'mono', style: 'font-weight:600' }, esc(name)),
       pill,
       egressEl,
+      blocked ? h('span', { class: 'pill danger', title: 'Policy-blocked operations in the last 7 days (gateway + Console denials)' }, `${blocked} blocked (7d)`) : null,
       bind
         ? h('span', { class: 'muted small' }, `policy ${bind.policyId}`)
         : h('span', { class: 'faint small' }, 'no policy bound'),
@@ -1731,6 +1744,14 @@ let drawerTimer = null;
 // ----------------------------------------------------------------
 const logsFilters = { q: '', action: '', result: '', window: '' };
 
+// Jump to Logs & Alerts pre-filtered to a specific concern — the filter bar
+// rebuilds from logsFilters on render, so the applied filter is visible and
+// clearable the normal way.
+function openLogs(partial) {
+  Object.assign(logsFilters, { q: '', action: '', result: '', window: '' }, partial || {});
+  setView('logs');
+}
+
 function entrySeverity(e) {
   if (/blocked/i.test(e.action || '')) return 'blocked';
   if (!e.ok) return 'warn';
@@ -1796,6 +1817,7 @@ function renderLogsAlerts() {
       alerts.push({
         sev: 'danger', title: `Sandbox "${sbName(sb)}" is ${st}`,
         detail: `Image ${sbImage(sb) || '?'}. Inspect it for the failure, then stop/remove and recreate.`, time: null,
+        filter: { q: sbName(sb) },
       });
     }
   }
@@ -1811,6 +1833,7 @@ function renderLogsAlerts() {
       title: `${blocked.length} blocked operation${blocked.length > 1 ? 's' : ''} in the last 24 h`,
       detail: 'A policy denied one or more actions (egress or tool allow-list). Latest: ' + blocked[0].action + ((blocked[0].args || []).length ? ' — ' + blocked[0].args.join(' ') : ''),
       time: blocked[0].ts,
+      filter: { q: 'blocked', window: '24h' },
     });
   }
 
@@ -1824,6 +1847,7 @@ function renderLogsAlerts() {
       title: `${failed.length} failed operation${failed.length > 1 ? 's' : ''} in the last 24 h`,
       detail: `Latest: ${latest.action}${errLine}`,
       time: latest.ts,
+      filter: { result: 'failed', window: '24h' },
     });
   }
 
@@ -1833,7 +1857,12 @@ function renderLogsAlerts() {
       h('span', {}, 'No active alerts — sandboxes healthy, no failures or policy blocks recorded recently.')));
   } else {
     for (const a of alerts) {
-      wrap.appendChild(h('div', { class: `alert ${a.sev}` },
+      wrap.appendChild(h('div', {
+        class: `alert ${a.sev}`,
+        style: 'cursor:pointer',
+        title: 'Show the matching audit rows',
+        onclick: () => openLogs(a.filter),
+      },
         h('div', { class: 'alert-head' },
           h('span', { class: `pill ${a.sev === 'danger' ? 'danger' : 'warn'}` }, a.sev === 'danger' ? 'critical' : 'warning'),
           h('strong', {}, a.title),
@@ -1856,7 +1885,10 @@ async function deriveResourceAlerts(wrap) {
       const lim = Number(m.memory_limit_bytes) || 0;
       const cpu = Number(m.cpu_percent) || 0;
       if (lim > 0 && mem / lim >= 0.8) {
-        wrap.appendChild(h('div', { class: 'alert warn' },
+        wrap.appendChild(h('div', {
+          class: 'alert warn', style: 'cursor:pointer', title: 'Show the matching audit rows',
+          onclick: () => openLogs({ q: sbName(sb) }),
+        },
           h('div', { class: 'alert-head' },
             h('span', { class: 'pill warn' }, 'warning'),
             h('strong', {}, `"${sbName(sb)}" is at ${Math.round((mem / lim) * 100)}% of its memory limit`),
@@ -1864,7 +1896,10 @@ async function deriveResourceAlerts(wrap) {
           h('div', { class: 'alert-detail' }, `${(mem / 1048576).toFixed(0)} MiB of ${(lim / 1048576).toFixed(0)} MiB. Workloads may OOM — consider a policy with a higher memory allowance.`),
         ));
       } else if (cpu >= 90) {
-        wrap.appendChild(h('div', { class: 'alert warn' },
+        wrap.appendChild(h('div', {
+          class: 'alert warn', style: 'cursor:pointer', title: 'Show the matching audit rows',
+          onclick: () => openLogs({ q: sbName(sb) }),
+        },
           h('div', { class: 'alert-head' },
             h('span', { class: 'pill warn' }, 'warning'),
             h('strong', {}, `"${sbName(sb)}" CPU at ${cpu}%`),

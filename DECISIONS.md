@@ -489,3 +489,16 @@ User request: "clean the dashboard view up, straighten the boxes, add in other u
 - The old session-lifecycle "Activity" feed (in-browser localStorage events) was replaced by the audit-based feed — the audit log is the durable superset (survives reloads, covers every view's actions, includes failures). `pushEvent` call sites remain but nothing renders `state.events` anymore; the tour step copy was updated to match.
 
 Verified in-browser at 1006px main width: cards 3-up equal height, panels equal height/top, no horizontal overflow, all other views regression-checked, canvas stable under polling.
+## Security review pass (boxes lined up + content refresh)
+User: "the security page, it needs to be reviewed, and have the boxes lined up."
+- **Alignment**: `.finding` rows switched from `align-items:flex-start` to `center` with `flex-wrap:wrap` so the name / status / posture / policy segments line up on one row and wrap cleanly at narrow widths (shared with the drawer Security tab and Policies — both re-checked, no regressions). Added `.posture-grid > * { min-width:0 }` so the two columns can't be pushed apart by long content. Registry login form already aligned (`.form-row` flex-end).
+- **Content refresh**: the "This UI adds" callout was stale (3 items); now 5 — audit trail explicitly covers Console execs, blocked attempts and redaction; added opt-in OTel telemetry (header values never logged) and the one-click crashed-sandbox clean-up.
+- **New signal**: each sandbox posture row now shows a "N blocked (7d)" pill derived from audit data (`exec blocked in <name>` entries, 7-day window), surfaced only when non-zero. Verified live: test-strict-google shows "4 blocked (7d)".
+
+## Alert drill-through pre-filtering
+User: clicking an alert should arrive at the audit timeline "pre-filtered to what that alert was about".
+- Added `openLogs(partial)` helper: resets `logsFilters`, applies the alert's filter context, then switches to Logs & Alerts. Because the filter bar is rebuilt from `logsFilters` on render, the applied filter is visible and clearable through the normal controls.
+- Alert contexts: crashed sandbox → text = sandbox name; blocked ops → text "blocked" + 24h window (the action string varies per sandbox so exact-action match would be wrong); failed ops → result=failed + 24h; memory/CPU pressure → text = sandbox name. All alert cards are now clickable (cursor + tooltip).
+- Dashboard "Alerts (24h)" card now arrives pre-filtered (result=failed + 24h — blocked entries carry `ok:false` so "failed" covers both). "View all" from Recent activity and the jump-row buttons stay unfiltered by design.
+- Usage & egress drill-downs already expand inline rows, so no logs link to rewire.
+- Verified in browser: dashboard card → failed+24h (45 rows), blocked alert → q=blocked+24h (9 rows), clearing the text box restores the table.
