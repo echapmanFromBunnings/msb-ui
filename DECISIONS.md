@@ -642,3 +642,18 @@ can never take the server down at boot.
 - Honest states, as specified: stopped/crashed sandboxes say "not reported while stopped" (msb only exposes metrics for running ones), and missing inspect fields render "not reported by msb" rather than guesses. Inspect results are cached per sandbox for 60s so the 10s refresh doesn't shell out per row every tick (stale cache is served on transient failure).
 - Placement: Insights group next to Usage & egress — it is usage analytics, not policy definition; the policy binding is shown as a cross-link instead.
 - Client-only: reuses existing /inspect and /metrics endpoints; new small .quota-bar CSS with green/yellow/red thresholds (75%/90%). Verified in the browser against a running sandbox and a deliberately stopped one.
+
+## Light mode (theme toggle)
+
+- Added a full light palette as a `:root[data-theme="light"]` override of the existing
+  CSS custom properties (same tokens, light-appropriate values). Because charts.js reads
+  --border/--text-muted via getComputedStyle at draw time, charts follow the theme
+  automatically; applyTheme also re-renders all registered charts immediately on toggle.
+- A small inline script in index.html applies the saved (or system-preferred) theme
+  before first paint, so there is no dark-flash on load in light mode.
+- Toggle button lives in the sidebar footer (above CLI status); shows the target theme
+  ("☀ Light theme" / "☾ Dark theme"). Choice persists in localStorage ('msb-ui-theme');
+  with no saved choice, prefers-color-scheme decides. The first-resolved theme is
+  persisted so the choice sticks even if the OS setting changes later.
+- Verified in browser: toggle flips all surfaces instantly, choice survives reload,
+  and system preference is honoured when nothing is saved.

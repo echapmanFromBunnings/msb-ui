@@ -4,6 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>msb-ui — microsandbox console</title>
+  <script>
+    // Apply the saved (or system-preferred) theme before first paint.
+    try {
+      var t = localStorage.getItem('msb-ui-theme');
+      if (!t) t = (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', t);
+    } catch (e) { document.documentElement.setAttribute('data-theme', 'dark'); }
+  </script>
   <link rel="stylesheet" href="styles.css">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1117'/%3E%3Cpath d='M16 5.4 25.6 11v10L16 26.6 6.4 21V11z' fill='%236e8efb' fill-opacity='0.14' stroke='%238da2fb' stroke-width='2.2' stroke-linejoin='round'/%3E%3Crect x='12.4' y='12.4' width='7.2' height='7.2' rx='2' fill='%238da2fb'/%3E%3C/svg%3E">
 </head>
@@ -22,6 +30,7 @@
       </div>
       <nav class="nav" id="nav"></nav>
       <div class="sidebar-footer">
+        <button class="theme-toggle" id="theme-toggle" title="Switch between dark and light theme"></button>
         <div class="cli-status" id="cli-status">
           <span class="dot" id="cli-dot"></span>
           <span id="cli-text">checking for msb…</span>

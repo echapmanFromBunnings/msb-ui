@@ -4048,7 +4048,26 @@ function renderGuides(main) {
   ));
 }
 
+// ------------------------------------------------------- theme
+
+const THEME_KEY = 'msb-ui-theme';
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  try { localStorage.setItem(THEME_KEY, theme); } catch { /* storage full/blocked */ }
+  const btn = document.getElementById('theme-toggle');
+  if (btn) btn.textContent = theme === 'light' ? '☀  Light theme' : '☾  Dark theme';
+  // Charts read palette from CSS vars at draw time — re-render so they switch immediately.
+  if (typeof ChartRegistry !== 'undefined') ChartRegistry.forEach((spec, canvas) => renderChart(canvas));
+}
+
+function toggleTheme() {
+  applyTheme(document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
+}
+
 async function boot() {
+  applyTheme(document.documentElement.getAttribute('data-theme') || 'dark'); // sync button label with the pre-paint choice
+  document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
   renderNav();
   setView('dashboard');
   await refreshStatus();
