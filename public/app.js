@@ -2565,6 +2565,8 @@ function renderGuides(main) {
       ['guide-network', '2 · Network egress policy'],
       ['guide-lifecycle', '3 · Lifecycle hygiene'],
       ['guide-posture', '4 · Security posture recap'],
+      ['guide-sandboxfile', '5 · Authoring sandbox definitions safely'],
+      ['guide-warm-workers', '6 · Warm workers from snapshots'],
     ]),
   ));
 
@@ -2673,6 +2675,58 @@ function renderGuides(main) {
     ),
 
     h('div', { class: 'callout ok', html: '<strong>Bottom line:</strong> msb gives you strong isolation and real default-deny egress; this UI adds visibility (metrics, logs, audit) and convenience — not a security perimeter of its own.' }),
+  ));
+
+  // ---- 5. authoring sandbox definitions safely ----
+  main.appendChild(h('div', { class: 'panel section guide-section', id: 'guide-sandboxfile' },
+    h('h2', {}, '5 · Authoring sandbox definitions safely'),
+    h('p', { html: 'A <strong>sandbox definition</strong> is the recipe you keep re-running: the ${IC}msb create${ci} invocation, or the SDK builder code that produces it (CLI, TypeScript, Python, Go, Rust). Treat it like infrastructure code — it decides what the workload can reach, what it knows, and what it runs on. Three rules cover most mistakes.' }),
+
+    h('h3', {}, 'Rule 1 — explicit egress allow-lists, never open defaults'),
+    h('ul', {},
+      h('li', { html: `Define every definition with ${IC}--net-default deny${ci} plus the specific ${IC}--net-rule allow@<domain>${ci} entries the workload actually calls. An open sandbox is fine for a five-minute experiment; it is not fine for anything you script, schedule, or hand to an agent.` }),
+      h('li', { html: 'Fully offline workloads (transforms, parsers, linters) should use ${IC}--no-net${ci} — the strongest and simplest policy.' }),
+      h('li', { html: 'Egress is <strong>create-time only</strong> — a definition that needs different access needs a new definition, not a tweak to a running sandbox (see section 2).' }),
+    ),
+
+    h('h3', {}, 'Rule 2 — secret substitution, not environment variables'),
+    h('ul', {},
+      h('li', { html: `Pass credentials with ${IC}--secret "API_KEY=\$API_KEY@api.example.com"${ci}: msb substitutes a <strong>placeholder</strong> inside the guest and injects the real value only at the edge for that host. The literal key never enters the VM, the disk image, or a snapshot.` }),
+      h('li', { html: `Never use ${IC}-e API_KEY=sk-live-...${ci} for credentials — that value is readable via ${IC}msb exec … -- env${ci}, lands in logs, and survives into snapshots. Reserve ${IC}--env${ci} for genuinely non-secret configuration (${IC}LOG_LEVEL=debug${ci}).` }),
+      h('li', { html: 'Scope secrets to the narrowest destination host (${IC}@api.example.com${ci}, not ${IC}@*${ci}), and pair with ${IC}--on-secret-violation block-and-log${ci} if your CLI version supports it, so misuse shows up in logs instead of silently passing.' }),
+    ),
+
+    h('h3', {}, 'Rule 3 — pin images'),
+    h('ul', {},
+      h('li', { html: `Pin what a definition runs on: a specific tag (${IC}python:3.12-slim${ci}) or digest over ${IC}latest${ci}. An unpinned definition changes behaviour under you the next time someone pulls — and microVMs make that drift especially confusing to debug.` }),
+      h('li', { html: 'For private images, pair the pin with the credential flow from section 1: host-side keyring, pull on the host, guest never sees the credential.' }),
+    ),
+
+    h('div', { class: 'callout info', html: `<strong>Template:</strong> ${IC}msb create --name <span class="inline-code">work</span> --net-default deny --net-rule "allow@api.example.com" ubuntu:24.04${ci} plus ${IC}--secret${ci} for anything authenticating. Start from that, add ${IC}--env${ci} for non-secret config, and keep the definition in version control next to the code it runs.` }),
+  ));
+
+  // ---- 6. warm workers from snapshots ----
+  main.appendChild(h('div', { class: 'panel section guide-section', id: 'guide-warm-workers' },
+    h('h2', {}, '6 · Warm workers from snapshots'),
+    h('p', { html: 'Booting a microVM and installing a toolchain on every run is slow and wasteful when the toolchain never changes. The <strong>warm worker</strong> pattern does the expensive setup <strong>once</strong>, snapshots the result, then launches clean, identical workers from that snapshot in a fraction of the time — the same idea as warm container pools, on microVM substrate.' }),
+
+    h('h3', {}, 'The pattern'),
+    codeBlock('# 1 — prepare a baseline once\nmsb run --name baseline --detach python -- sleep 3600\nmsb exec baseline -- pip install requests pandas\nmsb stop baseline\n\n# 2 — snapshot the prepared state\nmsb snap create warm-python --from baseline\n\n# 3 — launch clean workers from the snapshot, repeatedly\nmsb run --name worker-1 --snapshot warm-python -- python -c "import requests; print(requests.__version__)"\nmsb run --name worker-2 --snapshot warm-python -- python task.py'),
+    h('ul', {},
+      h('li', { html: '<strong>Baseline:</strong> start from the image, install what the workload needs, and stop it. This is the only slow step, and it happens once per toolchain version.' }),
+      h('li', { html: `<strong>Snapshot:</strong> ${IC}msb snap create <group> --from <baseline>${ci} captures the prepared disk. In this UI: Snapshots view → capture from a sandbox, group it descriptively (${IC}warm-python-3.12${ci}).` }),
+      h('li', { html: `<strong>Workers:</strong> each run creates a fresh sandbox <em>from</em> the snapshot — same toolchain, clean disk, no cross-run contamination. Workers are disposable: remove or let them idle-stop.` }),
+    ),
+
+    h('h3', {}, 'When to use it (and when not)'),
+    h('ul', {},
+      h('li', { html: '<strong>Good fit:</strong> repeated agent runs, CI matrices, batch jobs that all need the same heavy dependencies, interactive sessions you want to spawn often.' }),
+      h('li', { html: '<strong>Re-snapshot when the toolchain changes</strong> — the snapshot pins the toolchain like an image pin does. Bump the version, redo the baseline, keep the old group until the new one is proven.' }),
+      h('li', { html: '<strong>Don\u2019t snapshot secrets in.</strong> A snapshot preserves whatever the guest saw (section 1\u2019s snapshot caution). Build baselines with ${IC}--secret${ci} substitution or no credentials at all; authenticate per-run if a worker needs them.' }),
+      h('li', { html: 'Egress policy is bound at each worker\u2019s <strong>create</strong> time — snapshotting does not carry a network policy with it. Define the policy per worker (or via a bound policy in the Policies view) so warm workers stay as locked down as cold ones.' }),
+    ),
+
+    h('div', { class: 'callout warn', html: `<strong>Windows note:</strong> deleting old snapshot groups can hit the ${IC}os error 145/5${ci} CLI bug — the toast on the Snapshots view includes the workaround (section 3). Keep group names per toolchain version so cleanup stays infrequent and obvious.` }),
   ));
 }
 

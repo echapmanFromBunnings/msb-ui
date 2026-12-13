@@ -388,3 +388,31 @@ exists on this host, so cleanup was verified with an injected crashed
 entry (banner, confirm flow, per-item error toast all exercised
 against the live API). No new persistence; detection is purely derived
 from `msb ls` statuses.
+## Item 3 - Runbooks: safe sandbox definitions + warm workers
+(assignment 2026-02, feature queue item 3)
+
+Two new Guides sections, sourced from the vendored official microsandbox skill
+(.github/skills/microsandbox/references/{examples,cli-reference,sdk-*}.md) so the
+content matches the real CLI contract:
+
+- **5 - Authoring sandbox definitions safely.** Three rules: (1) explicit egress
+  allow-lists, never open defaults (cross-refs guide 2, create-time-only caveat);
+  (2) `--secret "ENV=VAL@host"` placeholder substitution instead of `-e` for
+  credentials - the real value never enters the guest, disk, or snapshots, with
+  narrowest-destination-host scoping and --on-secret-violation note; (3) pinned
+  images (tag/digest, never latest). Terminology note: msb has no literal
+  "Sandboxfile" construct, so the guide frames the rule as authoring the reusable
+  sandbox definition (create invocation / SDK builder code), which is what the
+  coordinator's "Sandboxfiles" ask maps to on this CLI.
+- **6 - Warm workers from snapshots.** The official pattern: baseline sandbox ->
+  exec installs -> stop -> `msb snap create <group> --from baseline` -> launch
+  clean workers per run via `msb run --snapshot`. Includes CLI snippet, the
+  in-app equivalents (Snapshots view capture/group), when-not-to-use guidance,
+  and two honesty caveats: snapshots preserve guest-visible state so never bake
+  secrets in, and egress policy binds at each worker's create time (snapshots do
+  not carry network policy). Windows snapshot-delete os error 145/5 caveat
+  cross-referenced.
+
+docs/index.html "In-app guides" feature card updated to mention both. Verified in
+browser: TOC lists all six entries; both sections render with headings, code
+blocks and callouts.
