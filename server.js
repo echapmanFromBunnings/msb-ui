@@ -780,7 +780,7 @@ route('POST', /^\/api\/pull$/, async (req, res) => {
   if (!body.ref || typeof body.ref !== 'string') return fail(res, 400, 'ref is required');
   const r = await run('pull image', ['pull', body.ref], { timeoutMs: 300000 });
   const err = cliResult(r);
-  if (err) return fail(res, err.status, err.body.message, err.body);
+  if (err) return fail(res, err.status, err.body.message, { ...err.body, stdout: r.stdout, stderr: r.stderr });
   sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
 });
 

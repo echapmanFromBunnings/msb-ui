@@ -724,6 +724,8 @@ async function quickPull() {
     msg.appendChild(h('div', { class: 'msg info' }, `Pulling ${ref}… (large images can take a while)`));
     const d = await api('/api/pull', { method: 'POST', body: { ref } });
     msg.innerHTML = '';
+    msg.appendChild(h('div', { class: 'msg ok' }, `Pulled ${ref}.`));
+    appendPullOutput(msg, d);
     toast(`Pulled ${ref}`, 'ok');
     input.value = '';
     pollImages();
@@ -731,6 +733,7 @@ async function quickPull() {
   } catch (e) {
     msg.innerHTML = '';
     msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+    if (e.data) appendPullOutput(msg, e.data);
   }
 }
 
@@ -1250,6 +1253,8 @@ function renderImages(main) {
       h('button', { class: 'btn primary', onclick: pullImage }, 'Pull'),
     ),
     h('div', { id: 'img-pull-msg' }),
+    h('div', { class: 'faint small', style: 'margin-top:10px' },
+      'Images are built and pushed outside this UI — the msb CLI ships no image-build command in 0.8.5. Build with your container tooling of choice (docker, nerdctl, …), push to a registry you can reach, then pull the reference here. '),
   );
   main.appendChild(pullPanel);
   const panel = h('div', { class: 'panel' }, h('div', { id: 'img-table-wrap' }));
@@ -1306,16 +1311,28 @@ async function pullImage() {
   const msg = $('#img-pull-msg');
   msg.innerHTML = '';
   if (!ref) return;
+  const t0 = Date.now();
+  const info = h('div', { class: 'msg info' }, `Pulling ${ref}… (large images can take a few minutes)`);
+  msg.appendChild(info);
   try {
-    msg.appendChild(h('div', { class: 'msg info' }, `Pulling ${ref}…`));
-    await api('/api/pull', { method: 'POST', body: { ref } });
+    const d = await api('/api/pull', { method: 'POST', body: { ref } });
     msg.innerHTML = '';
+    msg.appendChild(h('div', { class: 'msg ok' }, `Pulled ${ref} in ${((Date.now() - t0) / 1000).toFixed(1)}s.`));
+    appendPullOutput(msg, d);
     toast(`Pulled ${ref}`, 'ok');
     $('#img-pull-ref').value = '';
     pollImages();
   } catch (e) {
     msg.innerHTML = '';
     msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+    if (e.data) appendPullOutput(msg, e.data);
+  }
+}
+
+function appendPullOutput(container, d) {
+  const out = (d.stdout || '') + (d.stderr ? (d.stdout ? '\n' : '') + d.stderr : '');
+  if (out.trim()) {
+    container.appendChild(h('pre', { class: 'console small' }, esc(out.trim())));
   }
 }
 
@@ -3147,6 +3164,7 @@ function renderFaq(main) {
     ['Why did my sandbox stop by itself?', `This host idles sandboxes out quickly (~60s without activity). A sandbox you walked away from is almost certainly <strong>Stopped</strong> — start it again. Snapshot and fork need a live runtime, so start first if either is greyed out.`],
     ['Snapshot / image removal fails — what gives?', `A known msb 0.8.5 quirk: removing a snapshot <em>group</em> requires the ${IC}--checkpoint${ci} flag, and some removal paths report a misleading ${IC}Not authorized${ci} (a Docker Hub 401 quirk) when the real problem is a missing image. The UI\u2019s Snapshots view applies the workaround for you.`],
     ['Why do pulls of some images fail with "Not authorized"?', `Docker Hub returns 401 for both <em>private without credentials</em> and <em>simply nonexistent</em> images. For genuinely private images, store credentials first (Security → Registry credentials); if it still fails, check the image reference exists.`],
+    ['Can I build images from this UI?', `No — the msb CLI (0.8.5) has no image-build command. Build OCI images with your container tooling of choice (docker, nerdctl, buildah), push them to a registry this host can reach, then pull the reference in the Images view. The pull output is shown here, including the CLI's layer progress.`],
     ['Does msb-ui collect telemetry or phone home?', `No. It has <strong>zero npm dependencies</strong>, makes no outbound requests, binds to 127.0.0.1 only, and every mutating CLI call is written to a local append-only audit log you can read in Logs & Alerts. Event history and exec history live in your browser\u2019s localStorage.`],
     ['Can I see who did what?', `Every mutating call made through the UI (create/start/stop/remove/exec, policy changes, pulls) is appended to a server-side audit log with timestamp, endpoint, arguments and exit code — viewable in Logs & Alerts → Operation audit log. It covers UI actions only; direct CLI use is not captured.`],
     ['How do I run msb-ui?', `${IC}npm start${ci} in the msb-ui folder, then open ${IC}http://127.0.0.1:4173${ci}. No install step, no dependencies — just Node. See README.md for details.`],

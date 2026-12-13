@@ -522,3 +522,15 @@ Most of this already existed (capture from Snapshots view + drawer, restore, rem
 - Every transfer is audited (`copy file in` / `copy file out`) with the
   sandbox, path, direction and size; the local staging path is never written
   to the audit log.
+## Image management: pull output + honest build story (gap item 3)
+
+- The msb 0.8.5 CLI has **no image-build command** (`msb image` subcommands are
+  pull/list/inspect/load/save/remove/prune). A guided in-UI build flow is not
+  possible through the CLI, so rather than faking one we document the real
+  workflow: build with your container tooling, push to a registry, pull here.
+  Stated in the Images pull panel and a Help FAQ entry. (`msb create --file`
+  takes a Sandboxfile *sandbox config*, not an image build — not a substitute.)
+- Pull now shows the CLI's own output (layer progress on success; the full
+  stderr on failure) in a console block, plus elapsed time on success. The
+  server includes stdout/stderr in the pull error body so failures are
+  diagnosable without terminal access — previously the CLI output was dropped.
