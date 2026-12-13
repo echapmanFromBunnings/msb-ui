@@ -692,7 +692,22 @@ route('POST', /^\/api\/exec$/, async (req, res) => {
   }
   const r = await run(`exec in ${name}`, execArgs, { timeoutMs: 120000 });
   const err = cliResult(r);
-  if (err) return fail(res, err.status, err.body.message, err.body);
+  if (err) {
+    // A guest command exiting non-zero is a normal exec result the console
+    // must render (stdout/stderr + exit code), not an HTTP failure. Only
+    // escalate msb-level failures (CLI missing, timeout, sandbox not
+    // running/unknown). Heuristic: CLI_ERROR with output and an exit code
+    // that isn't an msb-level complaint.
+    const guestExit =
+      err.status === 500 &&
+      typeof err.body.exitCode === 'number' &&
+      (r.stdout || r.stderr || '').length > 0 &&
+      !/not running|no such|invalid|unknown sandbox|sandbox[^\n]*(not found|doesn't exist|does not exist)/i.test(r.stderr || '');
+    if (guestExit) {
+      return sendJson(res, 200, { ok: false, exitCode: r.code, stdout: r.stdout, stderr: r.stderr });
+    }
+    return fail(res, err.status, err.body.message, err.body);
+  }
   sendJson(res, 200, { ok: true, exitCode: r.code, stdout: r.stdout, stderr: r.stderr });
 });
 

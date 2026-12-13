@@ -319,3 +319,44 @@ filters (text=wget → 16 rows; ok 58 + failed 35 = 93) and real derived
 alerts (7 blocked ops, 35 failed ops in 24h); drawer open with tab
 'security' now renders the overview fallback with content; no
 horizontal overflow anywhere.
+---
+
+## Console tab: preset chips, not-running guard, non-zero exit handling (feature queue item 1)
+
+**What changed** (public/app.js, server.js):
+
+- **Preset chips** above the exec console — ps / uptime / df -h /
+  os-release / whoami / env. Clicking fills the input (does not
+  auto-run) so commands stay editable. Existing history chips are kept.
+- **Not-running guard** — if the sandbox is stopped/crashed, the exec
+  tab shows a warn callout and Run is blocked with a toast instead of
+  producing a cryptic CLI error.
+- **Non-zero guest exits are no longer HTTP errors.** Previously any
+  guest command exiting non-zero made `msb exec` exit non-zero, the
+  server escalated to HTTP 500, and the console lost its
+  `— exit N in Xms` line (it only printed `error: …`). Now the
+  exec route returns 200 with `ok:false` when the CLI ran and the
+  failure looks like a guest-level exit (CLI_ERROR with an exit code,
+  non-empty output, and a stderr that doesn't read like an msb-level
+  complaint such as "sandbox not found" / "not running"). The console
+  renders stdout/stderr + exit line as usual and the connection dot
+  goes neutral with `exit N`. Genuine msb-level failures (unknown
+  sandbox, not running, timeout, CLI missing) still escalate as before.
+  The client catch path also appends an exit line when the error
+  payload carries an exit code.
+
+**Decisions:**
+
+- Kept the existing audit action format `exec in <name>` (and
+  `exec blocked in <name>` for policy denials) rather than renaming
+  to `sandbox.exec` — consistency with existing log history and the
+  Logs & Alerts filters mattered more than the suggested naming.
+- The guest-vs-msb failure distinction is a heuristic on stderr text;
+  structured exit provenance isn't available from the CLI. Verified
+  live: `wget --version` (exit 1) → 200 + exit line; unknown sandbox
+  → 500 with "sandbox not found".
+
+**Verified live** (browser + curl, msb 0.8.5): chips render and fill
+input; policy tool rules still block `cat`/`echo` on the
+strict-policy sandbox (403 with clear message); exit line + elapsed +
+stderr styling correct; unknown-sandbox escalation intact.

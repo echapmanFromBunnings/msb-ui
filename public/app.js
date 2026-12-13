@@ -2052,9 +2052,35 @@ function renderMetricsTab(rerenderOnly) {
 
 const execState = { live: false, timer: null, histIdx: -1 };
 
+// One-click starters for the kinds of commands people reach for most;
+// clicking fills the input (not auto-run) so they stay editable.
+const EXEC_PRESETS = [
+  { label: 'ps', cmd: 'ps aux' },
+  { label: 'uptime', cmd: 'uptime' },
+  { label: 'df -h', cmd: 'df -h' },
+  { label: 'os-release', cmd: 'cat /etc/os-release' },
+  { label: 'whoami', cmd: 'whoami' },
+  { label: 'env', cmd: 'env' },
+];
+
 function renderExecTab(body) {
   body.innerHTML = '';
   const name = state.drawer.name;
+  const sb = state.sandboxes.find((s) => sbName(s) === name);
+  const running = sb ? isRunning(sb) : false;
+  const guard = h('div', { id: 'exec-guard' });
+  const renderGuard = () => {
+    const cur = state.sandboxes.find((s) => sbName(s) === name);
+    const ok = cur ? isRunning(cur) : false;
+    guard.innerHTML = '';
+    if (!ok) {
+      guard.appendChild(h('div', { class: 'callout warn' },
+        h('strong', {}, `Sandbox “${esc(name)}” is not running`),
+        h('span', {}, ` — current state: ${esc(cur ? sbStatus(cur) : 'unknown')}. Start it first; commands are rejected while the microVM is stopped or crashed.`),
+      ));
+    }
+    return ok;
+  };
   const out = h('div', { class: 'console', id: 'exec-out', style: 'height:340px' },
     h('span', { class: 'meta' }, `Console for ${name} — commands run via msb exec (no shell by default; use  sh -c "…"  for pipes/&&/redirects).`),
   );
@@ -2063,6 +2089,7 @@ function renderExecTab(body) {
   const conn = h('span', { class: 'conn-state' }, h('span', { class: 'dot' }), 'idle');
 
   const run = async () => {
+    if (!renderGuard()) { toast(`Sandbox “${name}” is not running — start it first.`, 'warn'); return; }
     const cmd = input.value.trim();
     if (!cmd) return;
     pushExecHistory(cmd);
@@ -2077,11 +2104,16 @@ function renderExecTab(body) {
       if (d.stdout) appendExecLine(out, d.stdout);
       if (d.stderr) appendExecLine(out, d.stderr, 'stderr');
       appendExecLine(out, `— exit ${d.exitCode ?? 0} in ${Date.now() - started}ms`, 'meta');
-      conn.querySelector('.dot').className = 'dot ok';
-      conn.lastChild.textContent = 'connected';
+      conn.querySelector('.dot').className = d.exitCode === 0 ? 'dot ok' : 'dot';
+      conn.lastChild.textContent = d.exitCode === 0 ? 'connected' : `exit ${d.exitCode ?? 0}`;
       out.scrollTop = out.scrollHeight;
     } catch (e) {
       appendExecLine(out, `error: ${e.message}`, 'stderr');
+      // Even on transport/server error, show the exit line when the CLI ran
+      // and the guest command itself reported an exit code.
+      if (e.data && typeof e.data.exitCode === 'number') {
+        appendExecLine(out, `— exit ${e.data.exitCode} in ${Date.now() - started}ms`, 'meta');
+      }
       conn.querySelector('.dot').className = 'dot bad';
       conn.lastChild.textContent = 'error';
       out.scrollTop = out.scrollHeight;
@@ -2131,7 +2163,16 @@ function renderExecTab(body) {
     }
   });
 
+  body.appendChild(h('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;margin-bottom:8px' },
+    h('span', { class: 'faint small', style: 'align-self:center' }, 'Presets:'),
+    ...EXEC_PRESETS.map((p) => h('button', {
+      class: 'btn sm ghost mono',
+      title: `Run: ${p.cmd}`,
+      onclick: () => { input.value = p.cmd; input.focus(); },
+    }, p.label)),
+  ));
   body.appendChild(out);
+  body.appendChild(guard);
   body.appendChild(h('div', { class: 'exec-bar' }, input,
     h('button', { class: 'btn primary sm', onclick: run }, 'Run'), liveBtn, conn));
   const hist = h('div', { class: 'panel', style: 'margin-top:12px;padding:10px 12px' },
