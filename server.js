@@ -1235,5 +1235,5 @@ server.listen(PORT, HOST, () => {
   msb.probe().then((p) => {
     if (p.installed) console.log(`msb detected: ${p.version} at ${p.binPath}`);
     else console.log('msb CLI not found yet — UI will keep re-checking every 30s.');
-  });
+  }).catch(() => { /* probe failure must never take the server down */ });
 });

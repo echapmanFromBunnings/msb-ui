@@ -609,3 +609,22 @@ RFC-quoted with a UTF-8 BOM so Excel opens it cleanly. Sandbox attribution is
 best-effort: known sandbox names, "… in &lt;name&gt;" action suffixes, then the
 second token of CLI-style actions — never invented. Exports are NOT capped at
 the 300-row display limit.
+## CI checks + CLI adapter hardening (gap round 2, item 3)
+
+**.github/workflows/ci.yml** runs on push/PR to main: Node 22, `node --check`
+over every .js file, then `node scripts/smoke.js`. No dependencies — the repo
+stays zero-dep and the job stays fast.
+
+**scripts/smoke.js** boots the server with a stubbed `msb` first on PATH and
+an ephemeral port (4399), waits for the listener, then requires HTTP 200 from
+every read-only endpoint (status, host, sandboxes, images, snapshots, policies,
+net-policies, registries, audit, otel, alerts-config), sanity-checks the
+sandboxes payload and that `/` serves the UI. Works on Linux CI and Windows
+local runs.
+
+**Real bug found by the smoke test, fixed in lib/msb.js:** Node refuses to
+spawn `.cmd`/`.bat` binaries directly (EINVAL) — exactly what an npm-global
+msb install produces. The adapter now routes .cmd/.bat through the shell on
+Windows, and a synchronous spawn throw resolves as a structured error instead
+of crashing. Also hardened the startup probe (`.catch`) so a probe failure
+can never take the server down at boot.
