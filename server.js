@@ -826,7 +826,7 @@ route('GET', /^\/api\/otel$/, async (req, res) => {
   sendJson(res, 200, { config: otel.getConfig(), status: otel.getStatus() });
 });
 
-// PUT /api/otel — { enabled?, endpoint?, serviceName?, intervalSeconds? }
+// PUT /api/otel — { enabled?, endpoint?, serviceName?, intervalSeconds?, headers? }
 route('PUT', /^\/api\/otel$/, async (req, res) => {
   const body = await readBody(req).catch((e) => ({ __error: e.message }));
   if (body.__error) return fail(res, 400, body.__error);
@@ -835,6 +835,14 @@ route('PUT', /^\/api\/otel$/, async (req, res) => {
   const changes = [];
   for (const k of ['enabled', 'endpoint', 'serviceName', 'intervalSeconds']) {
     if (before[k] !== config[k]) changes.push(`${k}: ${before[k]} -> ${config[k]}`);
+  }
+  // Header values are secrets — audit only the key NAMES that changed.
+  const bh = before.headers || {};
+  const nh = config.headers || {};
+  for (const k of [...new Set([...Object.keys(bh), ...Object.keys(nh)])].sort()) {
+    if (!(k in bh)) changes.push(`headers: added ${k}`);
+    else if (!(k in nh)) changes.push(`headers: removed ${k}`);
+    else if (bh[k] !== nh[k]) changes.push(`headers: changed ${k}`);
   }
   audit.append({ action: 'update otel config', args: changes.length ? changes : ['no change'], ok: true, exitCode: null, durationMs: 0 });
   sendJson(res, 200, { ok: true, config, status: otel.getStatus() });

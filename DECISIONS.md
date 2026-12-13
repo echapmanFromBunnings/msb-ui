@@ -460,3 +460,12 @@ The coordinator allowed items 5 and 6 to ship as one view if small enough; they 
 - **Top egress domains**: best-effort extraction from two honest signals — (1) commands blocked by tool policy rules (`exec blocked in <name>`) and (2) failed execs whose stderr matches network-failure patterns. Domains come from URL matches plus hostname-looking bare tokens (file-like TLDs filtered out). The view states plainly that egress denials are enforced inside the sandbox network stack and are **not individually logged**, allowed traffic is invisible — this is not a full request log.
 - **Data source**: the existing in-memory `state.auditEntries` (last 500 audit entries via `/api/audit`); no new persistence. `pollAudit` was generalised so the 10s audit poll also refreshes this view (it previously hard-returned unless the Logs view was active).
 - **Nav placement**: Insights group, because the data is operational analytics rather than governance configuration; noted per the coordinator's request to record the decision.
+
+## OTel custom request headers (secrets-safe)
+
+Many OTLP receivers require auth headers (`Authentication`, `api-key`, tenant IDs). The exporter config now carries an arbitrary `headers` map (`data/otel.json`), sent on every OTLP POST.
+
+- **Validation at save time** (`sanitize` in lib/otel.js): header names must be valid HTTP tokens (RFC 7230 charset), trimmed, max 64 chars; values trimmed, stripped of CR/LF and control chars (header-injection safe by construction), max 512 chars, max 20 headers. A blank name or value removes the row.
+- **Secret handling**: header VALUES are never written to audit.jsonl or error messages. The `update otel config` audit entry records only the key NAMES that were added/removed/changed. Verified: secret value absent from audit.jsonl after a config round-trip; captured collector request showed `api-key`/`x-tenant` arriving, and an attempted `\r\n` injection was neutralised to a single-line value.
+- **UI**: Telemetry view's export config gained a Custom request headers editor — key/value rows (values masked behind a show toggle), add/remove, hint explaining secret handling. Saving sends the full replacement map; blank-value rows remove headers.
+- Values do round-trip through GET /api/otel so the local UI can edit them — same loopback-only trust model as the rest of the config; the constraint enforced is logging/error leakage, not local display.

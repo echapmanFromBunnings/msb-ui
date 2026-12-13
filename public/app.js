@@ -2329,7 +2329,8 @@ function renderTelemetry(main) {
   main.appendChild(h('div', { class: 'callout info section', html:
     '<strong>What this exports:</strong> host-side operational telemetry — sandbox state, CPU/memory/disk/network counters and uptime, one gauge per metric per running sandbox, tagged with <span class="inline-code">sandbox.name</span> and <span class="inline-code">sandbox.image</span>. ' +
     'msb-ui ships <strong>OTLP over HTTP + JSON</strong> (the standard collector wire format) hand-rolled with zero dependencies. Point it at an OpenTelemetry Collector with an OTLP receiver (default port 4316) and route from there to Grafana, Prometheus remote-write, SigNoz, etc. ' +
-    'In-guest application telemetry (your code\u2019s spans and app logs) is a separate concern — see the security posture guide for the guest-side options.' }));
+    'In-guest application telemetry (your code\u2019s spans and app logs) is a separate concern — see the security posture guide for the guest-side options. ' +
+    'Receivers that require auth, api-key or tenant headers can be configured below — custom headers are sent with every export request and their values are never logged.' }));
 
   // --- config form ---
   let cur = null; // latest config
@@ -2347,6 +2348,14 @@ function renderTelemetry(main) {
     saveBtn.onclick = async () => {
       saveBtn.disabled = true;
       try {
+        // Header rows are sent as the full replacement map; the server drops
+        // rows with blank names or blank values (blank value = remove header).
+        const headers = {};
+        for (const row of headerRows) {
+          const k = row.key.trim();
+          if (!k) continue;
+          headers[k] = row.val.trim();
+        }
         const r = await api('/api/otel', {
           method: 'PUT',
           body: {
@@ -2354,10 +2363,13 @@ function renderTelemetry(main) {
             endpoint: endpointInput.value.trim(),
             serviceName: serviceInput.value.trim(),
             intervalSeconds: parseInt(intervalInput.value, 10),
+            headers,
           },
         });
         cur = r.config;
+        headerRows = Object.entries(cur.headers || {}).map(([k, v]) => ({ key: k, val: v }));
         toast('Telemetry config saved', 'ok');
+        renderConfigForm();
         renderStatus();
       } catch (e) {
         toast(e.message, 'error');
@@ -2396,6 +2408,49 @@ function renderTelemetry(main) {
         h('span', { class: 'form-hint' }, 'Sent as the OTel resource attribute service.name')),
       h('div', { class: 'field' }, h('label', {}, 'Export interval (seconds)'), intervalInput,
         h('span', { class: 'form-hint' }, '5–3600; one poll of msb ls + msb metrics per cycle'))));
+
+    // --- custom request headers (secrets: values are never logged; the audit
+    // trail records only which header NAMES changed) ---
+    let headerRows = Object.entries(cur.headers || {}).map(([k, v]) => ({ key: k, val: v }));
+    const showHeadersCb = h('input', { type: 'checkbox' });
+    const headerList = h('div', {});
+    function renderHeaderRows() {
+      headerList.innerHTML = '';
+      if (!headerRows.length) {
+        headerList.appendChild(h('div', { class: 'form-hint' }, 'No custom headers configured.'));
+      }
+      for (const row of headerRows) {
+        const keyIn = h('input', {
+          class: 'input mono', value: row.key, placeholder: 'Header name (e.g. api-key)',
+          style: 'flex:2;min-width:120px',
+          oninput: (ev) => { row.key = ev.target.value; },
+        });
+        const valIn = h('input', {
+          class: 'input mono', type: showHeadersCb.checked ? 'text' : 'password',
+          value: row.val, placeholder: 'value', style: 'flex:3;min-width:160px',
+          oninput: (ev) => { row.val = ev.target.value; },
+        });
+        const rmBtn = h('button', { class: 'btn ghost sm', title: 'Remove header' }, 'Remove');
+        rmBtn.onclick = () => { headerRows = headerRows.filter((r) => r !== row); renderHeaderRows(); };
+        headerList.appendChild(h('div', { class: 'flex', style: 'margin-bottom:6px' }, keyIn, valIn, rmBtn));
+      }
+    }
+    showHeadersCb.onchange = renderHeaderRows;
+    const addHeaderBtn = h('button', { class: 'btn ghost sm' }, '+ Add header');
+    addHeaderBtn.onclick = () => { headerRows.push({ key: '', val: '' }); renderHeaderRows(); };
+    renderHeaderRows();
+    configPanel.appendChild(h('div', { class: 'section' },
+      h('div', { class: 'flex', style: 'justify-content:space-between;margin-bottom:6px' },
+        h('label', { class: 'small', style: 'font-weight:600' }, 'Custom request headers'),
+        h('div', { class: 'flex' },
+          h('label', { class: 'small muted', style: 'display:flex;align-items:center;gap:4px' }, showHeadersCb, 'show'),
+          addHeaderBtn)),
+      headerList,
+      h('span', { class: 'form-hint' },
+        'Sent on every OTLP export request — for receivers that require auth / api-key / tenant headers. ' +
+        'Values are stored locally in data/otel.json and are never written to the audit log or error messages; ' +
+        'a blank value removes that header.')));
+
     configPanel.appendChild(h('div', { class: 'form-row' }, saveBtn, testBtn, testOut));
   }
 
