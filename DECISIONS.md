@@ -707,3 +707,10 @@ can never take the server down at boot.
 - `g`-prefixed jumps: `d` Dashboard, `s` Sandboxes, `i` Images, `n` Snapshots, `j` Jobs, `p` Policies, `l` Logs & Alerts, `t` Telemetry, `u` Usage & egress, `q` Quotas, `r` Reports. 1.2s window between `g` and the target key.
 - `?` opens a shortcuts overlay (themed panel, Esc / click-outside / Close to dismiss); Esc also clears a pending `g` and closes slideover/drawer as before.
 - No hijacking while typing: the handler ignores events from inputs, textareas, selects, contenteditable, and any ctrl/meta/alt combination — verified in browser (filter focus, jump sequence, overlay, typing guard).
+
+## First-run onboarding
+
+- Sandboxes view now distinguishes a fresh install from ordinary emptiness: zero sandboxes **and** zero cached images (with msb detected) renders a guided "Create your first sandbox" panel — name + image fields, ubuntu/python/alpine suggestion chips, inline create with a "first run pulls the image" note, and a link to the Get started walkthrough.
+- Deliberately two-field minimal: policies, egress and limits stay in the full `+ New sandbox` slide-over so there are two obvious paths, not one buried one.
+- Ordinary empty states preserved: sandboxless-with-images keeps the plain empty table; msb-not-detected now says so honestly (boot() awaits `/api/status` before the first sandbox poll, so the flag is never guessed).
+- Browser-verified all three branches by stubbing state (real host has sandboxes, so the guided panel only renders under the stub).

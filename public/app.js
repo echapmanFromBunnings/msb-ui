@@ -803,15 +803,84 @@ async function cleanupStaleSandboxes(list) {
   pollSandboxes();
 }
 
+// Guided first-run state: zero sandboxes AND zero cached images is the
+// fresh-install signal — offer a two-field create form instead of a bare
+// empty table. Deliberately minimal: policies, limits and networking stay
+// in the full slide-over, reachable from the header button.
+function renderFirstRunPanel(wrap) {
+  let image = 'ubuntu';
+  const nameInput = h('input', { class: 'input mono', placeholder: 'auto-generated if blank' });
+  const imgField = h('input', { class: 'input mono', value: image });
+  imgField.addEventListener('input', () => { image = imgField.value.trim(); renderChips(); });
+  const msg = h('div');
+  const createBtn = h('button', { class: 'btn primary' }, 'Create sandbox');
+  const chipsWrap = h('div', { class: 'flex wrap' });
+  const suggestions = [
+    { image: 'ubuntu', label: 'ubuntu — general purpose' },
+    { image: 'python', label: 'python — has python3' },
+    { image: 'alpine', label: 'alpine — minimal' },
+  ];
+  const renderChips = () => {
+    chipsWrap.innerHTML = '';
+    for (const s of suggestions) {
+      chipsWrap.appendChild(h('button', {
+        class: 'btn sm' + (imgField.value.trim() === s.image ? ' primary' : ''),
+        onclick: () => { image = s.image; imgField.value = s.image; renderChips(); },
+      }, s.label));
+    }
+  };
+  renderChips();
+  createBtn.addEventListener('click', async () => {
+    if (!image) { msg.innerHTML = ''; msg.appendChild(h('div', { class: 'msg error' }, 'Pick an image first.')); return; }
+    createBtn.disabled = true;
+    msg.innerHTML = '';
+    msg.appendChild(h('div', { class: 'msg info' }, `Creating “${nameInput.value.trim() || '(auto)'}” from ${image} — the first run pulls the image and can take a minute or two.`));
+    try {
+      await api('/api/sandboxes', { method: 'POST', body: { name: nameInput.value.trim() || undefined, image } });
+      toast('Sandbox created', 'ok');
+      pollSandboxes();
+    } catch (e) {
+      msg.innerHTML = '';
+      msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+      createBtn.disabled = false;
+    }
+  });
+  wrap.appendChild(h('div', { class: 'panel' },
+    h('div', { class: 'panel-title' }, 'Create your first sandbox'),
+    h('div', { class: 'small muted', style: 'margin-bottom:12px' },
+      'A sandbox is a hardware-virtualized microVM that boots in seconds. This host has no cached images yet, so the first create will pull one from a registry.'),
+    h('div', { class: 'form-row' },
+      h('div', { class: 'field' }, h('label', {}, 'Name'), nameInput),
+      h('div', { class: 'field' }, h('label', {}, 'Image'), imgField, h('span', { class: 'form-hint' }, 'Cached images appear here automatically once pulled')),
+    ),
+    chipsWrap,
+    h('div', { style: 'margin-top:12px' }, createBtn),
+    msg,
+    h('div', { class: 'faint small', style: 'margin-top:12px' },
+      'Need policies, egress rules or limits? Use “+ New sandbox” above for the full form, or the Get started walkthrough.'),
+    h('div', { style: 'margin-top:8px' },
+      h('button', { class: 'btn ghost sm', onclick: () => setView('getstarted') }, 'Open the Get started walkthrough →')),
+  ));
+}
+
 function renderSandboxTable() {
   const wrap = $('#sb-table-wrap');
   if (!wrap) return;
   wrap.innerHTML = '';
   if (!state.sandboxes.length) {
-    wrap.appendChild(h('div', { class: 'empty' },
-      h('div', { class: 'big' }, '◻'),
-      'No sandboxes yet. Create one to get started — it boots a hardware-virtualized microVM on this host.',
-    ));
+    // First-run onboarding: nothing created and nothing cached is the
+    // strongest "this is a fresh install" signal — offer a guided path
+    // instead of a bare empty table.
+    if (!state.images.length && state.cli.installed) {
+      renderFirstRunPanel(wrap);
+    } else {
+      wrap.appendChild(h('div', { class: 'empty' },
+        h('div', { class: 'big' }, '◻'),
+        state.cli.installed
+          ? 'No sandboxes yet. Create one to get started — it boots a hardware-virtualized microVM on this host.'
+          : 'msb has not been detected on this host yet — install microsandbox (see Help → Get started) and refresh.',
+      ));
+    }
     return;
   }
   const stale = state.sandboxes.filter(sbNeedsCleanup);
