@@ -37,7 +37,7 @@ bound to `127.0.0.1`.
 ## Quick start
 
 Requires **Windows** with the [microsandbox CLI](https://github.com/superradcompany/microsandbox)
-installed (`msb` on PATH, or in `%USERPROFILE%\.microsandbox\bin`) and **Node.js ≥ 18**
+installed (`msb` on PATH, or in `%USERPROFILE%\.microsandbox\bin`) and **Node.js ≥ 22 (LTS)**
 (built-in `http` only — there is nothing to install).
 
 ```powershell
