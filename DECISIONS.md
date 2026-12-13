@@ -682,3 +682,13 @@ can never take the server down at boot.
 - **Run results** are recorded per schedule (`lastRun: {ts, ok, detail, by}`, detail capped at 300 chars) and every run is audit-logged (`scheduled start/stop/snapshot`, `scheduled cleanup`, plus `run schedule now`, `pause schedule`, `resume schedule`, `delete schedule`, `save schedule`).
 - **Client**: new Jobs nav item (clock icon) with a create form (action/sandbox/group/schedule-type/id/label, auto-suggested ids), a table with next-run countdown (`fmtUntil`), last-run ok/fail pill + detail tooltip, Pause/Resume, Run now, and two-click Delete. 10s poll. Sandboxes drawer gained a "Schedule…" quick action that jumps to the form prefilled (stop for running sandboxes, start otherwise).
 - Verified end-to-end: API CRUD + run (correct CLI error surfaced for a no-op start), browser create/pause/resume/delete, drawer prefill.
+
+## Agents & CLI help page (agent recipes / MCP parity)
+
+- New Help view **Agents & CLI** documents what coding agents can drive today, honestly:
+  - The repo ships the **official microsandbox Agent Skill** (`.github/skills/microsandbox` from superradcompany/skills) — agents with project-skill support drive the `msb` CLI directly, with the skill's own security guidance (untrusted-output handling, least-privilege defaults, no literal secrets).
+  - **msb 0.8.5 does not ship its own MCP server** — verified against `msb --help`; the page says so explicitly rather than implying an MCP path exists, and notes an agent can wrap the CLI or the msb-ui REST API instead.
+  - A capability matrix separates CLI-reachable operations from **UI-only** state (policies/bindings, audit + derived alerts, scheduled jobs, templates, quotas/usage analytics, OTel + alert webhooks, backup/restore).
+  - A governance-bypass caveat: raw `msb` usage skips UI-layer enforcement (auditing, policy bindings); native egress still applies because it is enforced in the microVM stack at create time.
+  - The local REST API (`http://127.0.0.1:4173/api/...`) is documented as the audited automation surface, with its loopback-only/unauthenticated warning.
+- Linked from Get started → More help. Verified in browser.

@@ -426,6 +426,7 @@ const INSIGHT_VIEWS = [
 const HELP_VIEWS = [
   { id: 'getstarted', label: 'Get started', icon: 'rocket' },
   { id: 'guides', label: 'Guides', icon: 'book' },
+  { id: 'agents', label: 'Agents & CLI', icon: 'book' },
   { id: 'faq', label: 'FAQ', icon: 'help' },
 ];
 
@@ -494,6 +495,7 @@ function setView(view) {
   else if (view === 'quotas') renderQuotas(main);
   else if (view === 'getstarted') renderGetStarted(main);
   else if (view === 'guides') renderGuides(main);
+  else if (view === 'agents') renderAgentDocs(main);
   else if (view === 'faq') renderFaq(main);
 }
 
@@ -3931,6 +3933,7 @@ function renderGetStarted(main) {
     h('div', { class: 'panel-title' }, 'More help'),
     h('div', { class: 'btn-row' },
       h('button', { class: 'btn', onclick: () => setView('guides') }, icon('book'), 'Guides'),
+      h('button', { class: 'btn', onclick: () => setView('agents') }, icon('book'), 'Agents & CLI'),
       h('button', { class: 'btn', onclick: () => setView('faq') }, icon('help'), 'FAQ'),
       h('button', { class: 'btn', onclick: () => startTour(true) }, '▶ Replay tour'),
     ),
@@ -3940,6 +3943,77 @@ function renderGetStarted(main) {
 // ================================================================
 //  FAQ
 // ================================================================
+
+function renderAgentDocs(main) {
+  main.appendChild(viewHeader('Agents & CLI', 'what coding agents can drive — and what is UI-only'));
+
+  main.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'The official microsandbox Agent Skill ships with this repo'),
+    h('p', { html: `This repository includes the <strong>official microsandbox Agent Skill</strong> under ${'<span class="inline-code">'} .github/skills/microsandbox ${'</span>'} (from <span class="inline-code">superradcompany/skills</span>). Any coding agent that loads project skills — GitHub Copilot CLI/app, Claude Code, and similar — picks it up automatically and can then drive the ${'<span class="inline-code">'}msb${'</span>'} CLI directly: create sandboxes, exec commands, copy files, manage images and snapshots, and use the SDK references bundled in ${'<span class="inline-code">'}references/${'</span>'}.` }),
+    h('div', { class: 'callout info', html: `The skill's ${'<span class="inline-code">'}SKILL.md${'</span>'} carries upstream security guidance agents should follow: treat sandbox output as untrusted data, default to ${'<span class="inline-code">'}--no-net${'</span>'} or tight allow-lists for untrusted code, and never embed literal secrets in commands. ${'<strong>Note:</strong>'} msb 0.8.5 does not ship its own MCP server; the skill + CLI is the supported agent path. If you want MCP-style tool calls, an agent can wrap the ${'<span class="inline-code">'}msb${'</span>'} CLI or the msb-ui REST API (below).` }),
+  ));
+
+  const IC = '<span class="inline-code">';
+  const ci = '</span>';
+
+  const matrix = [
+    ['Sandbox lifecycle (create/start/stop/remove/restart/fork)', 'Yes — msb CLI', 'Via UI drawer + console'],
+    ['Exec commands, files in/out, logs, metrics, inspect', 'Yes — msb CLI', 'Drawer Console & Files tabs'],
+    ['Images (pull/list/remove), snapshots (capture/restore)', 'Yes — msb CLI', 'Images & Snapshots views'],
+    ['Registry credentials (host keyring)', 'Yes — msb CLI', 'Security view (values never displayed)'],
+    ['Egress allow-lists enforced at creation', 'Partly — create flags are CLI; stored intent is UI', 'Policies view'],
+    ['Policies, bindings, posture dashboard', 'No — UI-only state', 'Policies & Security views'],
+    ['Audit log, derived alerts, Logs & Alerts filters/export', 'No — UI-only', 'Logs & Alerts view'],
+    ['Scheduled jobs (start/stop/snapshot/cleanup)', 'No — UI-only (server scheduler)', 'Jobs view'],
+    ['Sandbox templates, resource-quota view, usage analytics', 'No — UI-only', 'Sandboxes / Quotas / Usage views'],
+    ['OTel export, alert webhooks, browser notifications', 'No — UI-only config', 'Telemetry & alert settings'],
+    ['State backup/restore, light theme, onboarding', 'No — UI-only', 'Various'],
+  ];
+
+  main.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'What agents can drive vs. what is UI-only'),
+    h('table', { class: 'table' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Capability'), h('th', {}, 'Agent-reachable (msb CLI)?'), h('th', {}, 'Where in this UI'))),
+      h('tbody', {}, ...matrix.map(([cap, agent, ui]) => h('tr', {},
+        h('td', {}, cap),
+        h('td', {}, agent.startsWith('Yes') ? h('span', { class: 'pill small running' }, 'yes') : agent.startsWith('Partly') ? h('span', { class: 'pill small warn' }, 'partly') : h('span', { class: 'pill small stopped' }, 'no'), ' ', h('span', { class: 'small faint' }, agent.replace(/^(Yes|Partly|No) — /, ''))),
+        h('td', {}, h('span', { class: 'small faint' }, ui)),
+      ))),
+    ),
+    h('div', { class: 'callout warn', html: `<strong>Governance bypass caveat:</strong> an agent (or you) running raw ${IC}msb${ci} in a terminal skips everything this UI enforces at its own layer — policies, per-sandbox egress intent, exec auditing, and alert derivation only see what goes through msb-ui. Native egress enforcement inside the microVM stack still applies because it is baked in at sandbox creation. For an auditable trail, prefer having agents go through the UI or its REST API.` }),
+  ));
+
+  main.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'msb-ui REST API — local automation surface'),
+    h('p', { html: `The server this UI runs also exposes its own REST API on ${IC}http://127.0.0.1:4173${ci}. Agents on the same machine can call it with ${IC}curl${ci}/${IC}Invoke-RestMethod${ci} for operations that carry msb-ui's governance (auditing, policy-aware exec, snapshots with the right flags). It is <strong>loopback-only and unauthenticated</strong> — anything on this machine can call it, so never expose it beyond 127.0.0.1.` }),
+    codeBlock(`GET  /api/status                  # msb installed? version
+GET  /api/sandboxes               # fleet list (name, image, status)
+POST /api/sandboxes               # create {name, image, ...}
+POST /api/sandboxes/:name/start   # also /stop, /remove
+GET  /api/sandboxes/:name/metrics # live metrics (cpu, mem, uptime)
+POST /api/exec                    # {name, command} — audited, policy-checked
+POST /api/pull                    # {image} — pull with live progress
+GET  /api/images                  # image cache with sizes
+GET  /api/snapshots               # checkpoint groups
+GET  /api/schedules               # scheduled jobs
+GET  /api/audit                   # audit trail (filtered)`),
+    h('div', { class: 'callout info', html: 'Every mutating endpoint writes an audit entry, so agent-driven actions still show up in Logs & Alerts — the difference from raw CLI use.' }),
+  ));
+
+  main.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'Example: agent runbook for this project'),
+    codeBlock(`# An agent working in this repo can already:
+msb create --name scratch --net-default deny alpine   # least-privilege start
+msb exec scratch -- "uname -a"                        # inspect
+msb copy scratch ./report.txt /tmp/report.txt         # move data out
+msb remove scratch                                    # clean up
+
+# Or through msb-ui so it is audited and policy-checked:
+curl -s http://127.0.0.1:4173/api/exec \\
+  -H "content-type: application/json" \\
+  -d '{"name":"scratch","command":"uname -a"}'`),
+  ));
+}
 
 function renderFaq(main) {
   main.appendChild(viewHeader('FAQ', 'frequently asked questions'));
