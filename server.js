@@ -1071,6 +1071,190 @@ route('DELETE', /^\/api\/snapshots\/([^/]+)$/, async (req, res, m, url) => {
   sendJson(res, 200, { ok: true, stdout: r.stdout, stderr: r.stderr });
 });
 
+// ------------------------------------------------------------- schedules
+
+// Recurring jobs (start/stop a sandbox, capture a snapshot, clean up crashed
+// sandboxes). IMPORTANT: schedules only fire while this msb-ui server process
+// is running — it is a plain in-process setInterval, not a system scheduler.
+// Runs missed while the server was down are skipped (nextRun is recomputed to
+// the next future time on load and after each run), never replayed.
+const SCHEDULE_FILE = path.join(__dirname, 'data', 'schedules.json');
+const SCHEDULE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const SCHED_ACTIONS = ['start', 'stop', 'snapshot', 'cleanup'];
+
+function loadSchedules() { return loadJsonFile(SCHEDULE_FILE, {}); }
+function saveSchedules(s) { saveJsonFile(SCHEDULE_FILE, s); }
+
+function scheduleDescribe(s) {
+  if (s.everyMinutes) return `every ${s.everyMinutes}m`;
+  return `daily at ${s.atTime}`;
+}
+
+function computeNextRun(s, from = Date.now()) {
+  if (s.everyMinutes) return from + s.everyMinutes * 60000;
+  const [hh, mm] = String(s.atTime).split(':').map(Number);
+  const d = new Date(from);
+  d.setHours(hh, mm, 0, 0);
+  if (d.getTime() <= from) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+
+/** Execute one schedule. Returns { ok, detail }. Errors are captured, not thrown. */
+async function executeSchedule(s) {
+  if (s.action === 'cleanup') {
+    const lr = await msb.runMsbJson(['ls'], { timeoutMs: 20000 });
+    if (lr.notInstalled) return { ok: false, detail: 'msb CLI not installed' };
+    if (lr.code !== 0) return { ok: false, detail: (lr.stderr || 'msb ls failed').slice(0, 300) };
+    const list = Array.isArray(lr.json) ? lr.json : [];
+    const crashed = list.filter((sb) => /crash|error|fail/i.test(String(sb.status || '')));
+    if (!crashed.length) return { ok: true, detail: 'nothing to clean up' };
+    const results = [];
+    for (const sb of crashed) {
+      const r = await run('scheduled cleanup', ['rm', String(sb.name), '--force'], { timeoutMs: 60000 });
+      results.push(`${sb.name}:${r.code === 0 ? 'removed' : 'FAILED'}`);
+    }
+    return { ok: results.every((x) => x.endsWith('removed')), detail: results.join(', ').slice(0, 300) };
+  }
+  const verbs = { start: 'start', stop: 'stop', snapshot: 'snapshot' };
+  const argsets = {
+    start: ['start', s.sandbox],
+    stop: ['stop', s.sandbox, '--timeout', '10'],
+    snapshot: ['snap', 'create', ...(s.group ? [s.group] : []), '--sandbox', s.sandbox],
+  };
+  const timeoutMs = s.action === 'snapshot' ? 300000 : 120000;
+  const r = await run(`scheduled ${verbs[s.action]}`, argsets[s.action], { timeoutMs });
+  if (r.notInstalled) return { ok: false, detail: 'msb CLI not installed' };
+  const detail = (r.code === 0 ? (r.stdout || 'ok') : (r.stderr || `exit ${r.code}`)).trim();
+  return { ok: r.code === 0, detail: detail.slice(0, 300) };
+}
+
+const runningScheduleIds = new Set();
+
+async function recordScheduleRun(all, s) {
+  runningScheduleIds.add(s.id);
+  try {
+    const result = await executeSchedule(s);
+    s.lastRun = { ts: Date.now(), ok: result.ok, detail: result.detail || '', by: 'scheduler' };
+  } catch (e) {
+    s.lastRun = { ts: Date.now(), ok: false, detail: String(e.message || e).slice(0, 300), by: 'scheduler' };
+  } finally {
+    // Always advance nextRun — even on failure — so a broken job cannot spin the tick.
+    s.nextRun = computeNextRun(s);
+    runningScheduleIds.delete(s.id);
+  }
+}
+
+async function scheduleTick() {
+  try {
+    const all = loadSchedules();
+    let changed = false;
+    const now = Date.now();
+    for (const s of Object.values(all)) {
+      if (!s.enabled || runningScheduleIds.has(s.id)) continue;
+      if ((s.nextRun || 0) > now) continue;
+      changed = true;
+      await recordScheduleRun(all, s);
+    }
+    if (changed) saveSchedules(all);
+  } catch { /* a scheduler tick must never crash the server */ }
+}
+
+function initSchedules() {
+  const all = loadSchedules();
+  let changed = false;
+  const now = Date.now();
+  for (const s of Object.values(all)) {
+    if (!s.nextRun || s.nextRun < now) { s.nextRun = computeNextRun(s); changed = true; } // skip missed runs
+  }
+  if (changed) saveSchedules(all);
+  setInterval(scheduleTick, 30000).unref();
+}
+
+// GET /api/schedules — list schedules
+route('GET', /^\/api\/schedules$/, async (req, res) => {
+  sendJson(res, 200, { schedules: Object.values(loadSchedules()) });
+});
+
+// POST /api/schedules — create or replace:
+// { id, action: start|stop|snapshot|cleanup, sandbox?, group?, atTime? "HH:MM" | everyMinutes?, enabled? }
+route('POST', /^\/api\/schedules$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const id = typeof body.id === 'string' ? body.id.trim() : '';
+  if (!SCHEDULE_ID_RE.test(id)) return fail(res, 400, 'Invalid id (lowercase letters, digits, . _ -)');
+  if (!SCHED_ACTIONS.includes(body.action)) return fail(res, 400, 'action must be one of: ' + SCHED_ACTIONS.join(', '));
+  let sandbox;
+  if (body.action !== 'cleanup') {
+    if (typeof body.sandbox !== 'string' || !validName(body.sandbox)) return fail(res, 400, 'Valid "sandbox" is required');
+    sandbox = body.sandbox;
+  }
+  let group;
+  if (body.action === 'snapshot' && body.group !== undefined) {
+    if (!validName(body.group)) return fail(res, 400, 'Invalid snapshot group name');
+    group = body.group;
+  }
+  const s = { id, action: body.action, sandbox, group };
+  if (body.everyMinutes !== undefined) {
+    const mins = Number(body.everyMinutes);
+    if (!Number.isInteger(mins) || mins < 1 || mins > 7 * 24 * 60) return fail(res, 400, 'everyMinutes must be 1..10080');
+    s.everyMinutes = mins;
+  } else {
+    if (typeof body.atTime !== 'string' || !TIME_RE.test(body.atTime)) return fail(res, 400, 'atTime must be HH:MM (24h)');
+    s.atTime = body.atTime;
+  }
+  const all = loadSchedules();
+  const prev = all[id] || {};
+  s.enabled = body.enabled !== false;
+  if (typeof body.label === 'string' && body.label.trim()) s.label = body.label.trim().slice(0, 80);
+  s.createdAt = prev.createdAt || new Date().toISOString();
+  if (prev.lastRun) s.lastRun = prev.lastRun;
+  s.nextRun = computeNextRun(s);
+  all[id] = s;
+  saveSchedules(all);
+  audit.append({ action: 'save schedule', args: [id, body.action, sandbox || ''], ok: true, exitCode: 0, durationMs: 0 });
+  sendJson(res, 200, { ok: true, schedule: s });
+});
+
+// POST /api/schedules/:id/run — trigger immediately (does not change nextRun)
+route('POST', /^\/api\/schedules\/([^/]+)\/run$/, async (req, res, m) => {
+  const id = decodeURIComponent(m[1]);
+  const all = loadSchedules();
+  const s = all[id];
+  if (!s) return fail(res, 404, 'No such schedule');
+  if (runningScheduleIds.has(id)) return fail(res, 409, 'Schedule is already running');
+  audit.append({ action: 'run schedule now', args: [id], ok: true, exitCode: 0, durationMs: 0 });
+  const result = await executeSchedule(s);
+  s.lastRun = { ts: Date.now(), ok: result.ok, detail: result.detail || '', by: 'manual' };
+  saveSchedules(all);
+  sendJson(res, 200, { ok: result.ok, detail: result.detail, lastRun: s.lastRun });
+});
+
+// POST /api/schedules/:id/enabled — { enabled: bool } pause/resume
+route('POST', /^\/api\/schedules\/([^/]+)\/enabled$/, async (req, res, m) => {
+  const id = decodeURIComponent(m[1]);
+  const body = await readBody(req).catch(() => ({}));
+  const all = loadSchedules();
+  const s = all[id];
+  if (!s) return fail(res, 404, 'No such schedule');
+  s.enabled = !!body.enabled;
+  if (s.enabled) s.nextRun = computeNextRun(s); // resuming from now, not from a stale due time
+  saveSchedules(all);
+  audit.append({ action: s.enabled ? 'resume schedule' : 'pause schedule', args: [id], ok: true, exitCode: 0, durationMs: 0 });
+  sendJson(res, 200, { ok: true, schedule: s });
+});
+
+// DELETE /api/schedules/:id
+route('DELETE', /^\/api\/schedules\/([^/]+)$/, async (req, res, m) => {
+  const id = decodeURIComponent(m[1]);
+  const all = loadSchedules();
+  if (!all[id]) return fail(res, 404, 'No such schedule');
+  delete all[id];
+  saveSchedules(all);
+  audit.append({ action: 'delete schedule', args: [id], ok: true, exitCode: 0, durationMs: 0 });
+  sendJson(res, 200, { ok: true });
+});
+
 // ------------------------------------------------------------- audit
 
 // GET /api/audit?limit=N — recent mutating operations (newest first)
@@ -1275,6 +1459,7 @@ setInterval(() => msb.resetCache(), 30000).unref();
 
 otel.init(); // opt-in OTLP metrics export (data/otel.json)
 alerts.init(); // opt-in alert webhook delivery (data/alerts.json)
+initSchedules(); // in-process scheduler for data/schedules.json (only fires while this server runs)
 
 server.listen(PORT, HOST, () => {
   console.log(`msb-ui listening on http://${HOST}:${PORT}`);

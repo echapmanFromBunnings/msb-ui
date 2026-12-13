@@ -672,3 +672,13 @@ can never take the server down at boot.
   aggregated (would require expanding every checkpoint group).
 - The inspect cache (quotaInspectCache) now caches storage alongside resources, so
   the new columns cost no extra CLI calls.
+## Scheduled automations (Jobs view)
+
+- **Server-side scheduler** in server.js: schedules persist to `data/schedules.json`; a 30s tick (unref'd interval) checks for due schedules and executes them. Actions: `start`, `stop`, `snapshot` (with optional group), and `cleanup` (lists sandboxes, removes anything matching /crash|error|fail/i with `msb rm --force`).
+- **Schedules only fire while the msb-ui server is running.** This is a deliberate trade-off of the zero-daemon architecture: no Windows service, no Task Scheduler registration. The Jobs view states this in its info banner.
+- **Missed runs are skipped, not replayed.** On startup `initSchedules()` recomputes `nextRun` for any schedule whose due time passed while the server was down, and clears it — a laptop that slept overnight does not fire a burst of jobs on wake.
+- **Schedule model**: either `atTime` (HH:MM local, daily) or `everyMinutes` (1..10080, rolling from last run). Ids are `[a-z0-9][a-z0-9._-]{0,63}`. Create replaces an existing id (upsert), preserving `createdAt`/`lastRun`.
+- **Guarded execution**: an in-memory `runningScheduleIds` set prevents a slow job (e.g. a 5-minute snapshot) from overlapping itself on the next tick; manual "Run now" returns 409 while a scheduled run is in flight. Manual runs do NOT advance `nextRun`; scheduled runs do.
+- **Run results** are recorded per schedule (`lastRun: {ts, ok, detail, by}`, detail capped at 300 chars) and every run is audit-logged (`scheduled start/stop/snapshot`, `scheduled cleanup`, plus `run schedule now`, `pause schedule`, `resume schedule`, `delete schedule`, `save schedule`).
+- **Client**: new Jobs nav item (clock icon) with a create form (action/sandbox/group/schedule-type/id/label, auto-suggested ids), a table with next-run countdown (`fmtUntil`), last-run ok/fail pill + detail tooltip, Pause/Resume, Run now, and two-click Delete. 10s poll. Sandboxes drawer gained a "Schedule…" quick action that jumps to the form prefilled (stop for running sandboxes, start otherwise).
+- Verified end-to-end: API CRUD + run (correct CLI error surfaced for a no-op start), browser create/pause/resume/delete, drawer prefill.

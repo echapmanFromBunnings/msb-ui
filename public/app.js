@@ -187,6 +187,7 @@ const ICONS = {
   logs: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2a4 4 0 0 1 4 4v2.6l1.2 2.2H2.8L4 8.6V6a4 4 0 0 1 4-4z"/><path d="M6.5 13a1.6 1.6 0 0 0 3 0"/></svg>',
   pulse: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 8h3l1.8-4.5 3.4 9 1.8-4.5h3"/></svg>',
   chart: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 13.5h11"/><path d="M4 13.5V8.5"/><path d="M8 13.5V4"/><path d="M12 13.5V6.5"/></svg>',
+  clock: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.5V8l2.5 1.5"/></svg>',
 };
 function icon(name) {
   return h('span', { class: 'icon', html: ICONS[name] || '', style: 'display:inline-flex;width:14px;height:14px' });
@@ -404,6 +405,7 @@ const VIEWS = [
   { id: 'sandboxes', label: 'Sandboxes', icon: 'sandbox' },
   { id: 'images', label: 'Images', icon: 'image' },
   { id: 'snapshots', label: 'Snapshots', icon: 'snapshot' },
+  { id: 'jobs', label: 'Jobs', icon: 'clock' },
 ];
 
 // Governance area: policy definition, posture/credentials, and the audit trail.
@@ -483,6 +485,7 @@ function setView(view) {
   else if (view === 'sandboxes') renderSandboxes(main);
   else if (view === 'images') renderImages(main);
   else if (view === 'snapshots') renderSnapshots(main);
+  else if (view === 'jobs') renderJobs(main);
   else if (view === 'policies') renderPolicies(main);
   else if (view === 'security') renderSecurity(main);
   else if (view === 'logs') renderLogs(main);
@@ -2290,6 +2293,15 @@ async function renderOverviewTab(body, sb) {
     h('button', { class: 'btn sm', onclick: () => snapshotFromDrawer() }, icon('camera'), 'Snapshot'),
     running ? h('button', { class: 'btn sm', onclick: () => openForkSlideOver(name) }, icon('fork'), 'Fork') : null,
     h('button', {
+      class: 'btn sm',
+      title: 'Create a scheduled job for this sandbox',
+      onclick: () => {
+        pendingScheduleTarget = { action: running ? 'stop' : 'start', sandbox: name, id: `${running ? 'stop' : 'start'}-${name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/-+$/g, '').slice(0, 64)}` };
+        closeDrawer();
+        setView('jobs');
+      },
+    }, icon('clock'), 'Schedule…'),
+    h('button', {
       class: 'btn sm danger',
       onclick: (e) => {
         const btn = e.target.closest('button');
@@ -3439,6 +3451,16 @@ function fmtDuration(secs) {
   return `${s}s`;
 }
 
+// Time until a future timestamp ("in 3h 12m"), for scheduled next-run display.
+function fmtUntil(ts) {
+  if (!ts) return '—';
+  const s = Math.max(0, Math.floor((ts - Date.now()) / 1000));
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  if (d) return `in ${d}d ${h}h`;
+  if (h) return `in ${h}h ${m}m`;
+  return `in ${m}m`;
+}
+
 function fmtMemMib(mib) {
   if (mib == null) return null;
   return mib >= 1024 ? `${(mib / 1024).toFixed(mib % 1024 ? 1 : 0)} GiB` : `${mib} MiB`;
@@ -3590,6 +3612,214 @@ async function refreshQuotas() {
         ? h('a', { href: '#', class: 'small', onclick: (e) => { e.preventDefault(); setView('policies'); } }, esc(binding.policyId))
         : h('span', { class: 'muted small' }, 'create-time flags'),
       ),
+    ));
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(h('div', { class: 'panel' }, table));
+}
+
+// ================================================================
+//  Jobs view (scheduled automations)
+// ================================================================
+
+// Set when arriving from a sandbox row's "Schedule…" action; consumed by renderJobs.
+let pendingScheduleTarget = null;
+
+function scheduleTargetLabel(s) {
+  if (s.action === 'cleanup') return 'crashed sandboxes';
+  return `${s.action} → ${s.sandbox}${s.action === 'snapshot' && s.group ? ` (group ${s.group})` : ''}`;
+}
+
+function scheduleDescribe(s) {
+  if (s.everyMinutes) return `every ${num(s.everyMinutes)} min`;
+  return `daily ${esc(String(s.atTime || '?'))}`;
+}
+
+function renderJobs(main) {
+  main.appendChild(viewHeader('Jobs', 'recurring scheduled actions',
+    h('button', { class: 'btn', onclick: () => refreshJobs() }, icon('refresh'), 'Refresh'),
+  ));
+  main.appendChild(h('div', { class: 'msg info small', style: 'margin-bottom:12px' },
+    'Jobs run inside the msb-ui server process — they only fire while this server is running. ',
+    'Runs missed while the server was down are skipped, never replayed. Each run is audit-logged and shows in ',
+    h('a', { href: '#', onclick: (e) => { e.preventDefault(); setView('logs'); } }, 'Logs & Alerts'), ' under a ',
+    h('span', { class: 'mono' }, 'scheduled …'), ' action.',
+  ));
+  main.appendChild(h('div', { id: 'jobs-new' }));
+  main.appendChild(h('div', { id: 'jobs-body' }));
+  refreshJobs();
+  viewTimer = setInterval(refreshJobs, 10000);
+}
+
+function renderNewJobForm(wrap, prefill) {
+  wrap.innerHTML = '';
+  const actionSel = h('select', { class: 'input' },
+    h('option', { value: 'start' }, 'Start sandbox'),
+    h('option', { value: 'stop' }, 'Stop sandbox'),
+    h('option', { value: 'snapshot' }, 'Snapshot sandbox'),
+    h('option', { value: 'cleanup' }, 'Clean up crashed sandboxes'),
+  );
+  const sbSel = h('select', { class: 'input' });
+  const groupInput = h('input', { class: 'input mono', placeholder: 'snapshot group (optional)' });
+  const dailyInput = h('input', { class: 'input', type: 'time', value: '08:00', style: 'width:110px' });
+  const intervalInput = h('input', { class: 'input', type: 'number', min: '1', max: '10080', value: '60', style: 'width:90px' });
+  const schedMode = h('select', { class: 'input' },
+    h('option', { value: 'daily' }, 'Daily at'),
+    h('option', { value: 'interval' }, 'Every N minutes'),
+  );
+  const idInput = h('input', { class: 'input mono', placeholder: 'job-id' });
+  const labelInput = h('input', { class: 'input', placeholder: 'label (optional)' });
+  let idTouched = false;
+  idInput.addEventListener('input', () => { idTouched = true; });
+
+  function refreshTargets() {
+    const cur = sbSel.value;
+    sbSel.innerHTML = '';
+    for (const sb of state.sandboxes || []) {
+      sbSel.appendChild(h('option', { value: sbName(sb) }, `${sbName(sb)} (${sbStatus(sb) || '?'})`));
+    }
+    if (cur && [...sbSel.options].some((o) => o.value === cur)) sbSel.value = cur;
+  }
+  function syncVisibility() {
+    const act = actionSel.value;
+    sbField.classList.toggle('hidden', act === 'cleanup');
+    groupField.classList.toggle('hidden', act !== 'snapshot');
+    if (!idTouched) {
+      idInput.value = act === 'cleanup' ? 'cleanup-crashed' : `${act}-${sbSel.value || 'sandbox'}`.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/-+$/g, '').slice(0, 64);
+    }
+  }
+  const sbField = h('label', { class: 'field' }, h('span', { class: 'faint small' }, 'Sandbox'), sbSel);
+  const groupField = h('label', { class: 'field' }, h('span', { class: 'faint small' }, 'Snapshot group'), groupInput);
+  const schedField = h('label', { class: 'field' }, h('span', { class: 'faint small' }, 'Schedule'), h('div', { class: 'flex', style: 'gap:6px' }, schedMode, dailyInput, intervalInput));
+  const idField = h('label', { class: 'field' }, h('span', { class: 'faint small' }, 'Job id'), idInput);
+  const labelField = h('label', { class: 'field' }, h('span', { class: 'faint small' }, 'Label'), labelInput);
+  const actField = h('label', { class: 'field' }, h('span', { class: 'faint small' }, 'Action'), actionSel);
+  actionSel.addEventListener('change', syncVisibility);
+  sbSel.addEventListener('change', syncVisibility);
+  refreshTargets();
+  if (prefill) {
+    actionSel.value = prefill.action || 'start';
+    if (prefill.sandbox) sbSel.value = prefill.sandbox;
+    if (prefill.id) { idInput.value = prefill.id; idTouched = true; }
+  }
+  syncVisibility();
+
+  async function createJob() {
+    const act = actionSel.value;
+    const body = {
+      id: idInput.value.trim().toLowerCase(),
+      action: act,
+      enabled: true,
+    };
+    if (act !== 'cleanup') body.sandbox = sbSel.value;
+    if (act === 'snapshot' && groupInput.value.trim()) body.group = groupInput.value.trim();
+    if (schedMode.value === 'interval') body.everyMinutes = Number(intervalInput.value);
+    else body.atTime = dailyInput.value;
+    if (labelInput.value.trim()) body.label = labelInput.value.trim();
+    try {
+      const r = await api('/api/schedules', { method: 'POST', body });
+      toast(`Job ${r.schedule.id} created — next run ${new Date(r.schedule.nextRun).toLocaleString()}`, 'ok');
+      refreshJobs();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  wrap.appendChild(h('div', { class: 'panel section' },
+    h('div', { class: 'panel-title' }, 'New job'),
+    h('div', { class: 'flex wrap', style: 'gap:10px;align-items:end;margin-top:8px' },
+      actField, sbField, groupField, schedField, idField, labelField,
+      h('button', { class: 'btn primary', onclick: createJob }, '+ Create job'),
+    ),
+  ));
+}
+
+async function refreshJobs() {
+  const newWrap = $('#jobs-new');
+  const wrap = $('#jobs-body');
+  if (!wrap) return; // view switched away
+  if (newWrap) renderNewJobForm(newWrap, pendingScheduleTarget);
+  pendingScheduleTarget = null;
+  let data;
+  try {
+    data = await api('/api/schedules');
+  } catch (e) {
+    wrap.innerHTML = '';
+    wrap.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+    return;
+  }
+  const list = data.schedules || [];
+  wrap.innerHTML = '';
+  if (!list.length) {
+    wrap.appendChild(h('div', { class: 'empty' },
+      h('div', { class: 'big' }, '◷'),
+      'No jobs yet. Schedule recurring starts/stops, nightly snapshots, or an hourly crashed-sandbox cleanup above.',
+    ));
+    return;
+  }
+  const table = h('table', { class: 'table' });
+  table.appendChild(h('thead', {}, h('tr', {},
+    h('th', {}, 'Job'),
+    h('th', {}, 'Action'),
+    h('th', {}, 'Schedule'),
+    h('th', {}, 'Next run'),
+    h('th', {}, 'Last run'),
+    h('th', {}, 'Status'),
+    h('th', { style: 'text-align:right' }, 'Actions'),
+  )));
+  const tbody = h('tbody');
+  for (const s of list) {
+    const lr = s.lastRun;
+    tbody.appendChild(h('tr', {},
+      h('td', {},
+        h('span', { class: 'mono' }, esc(s.id)),
+        s.label ? h('div', { class: 'faint small' }, esc(s.label)) : null,
+      ),
+      h('td', {}, esc(scheduleTargetLabel(s))),
+      h('td', {}, h('span', { class: 'mono small' }, esc(scheduleDescribe(s)))),
+      h('td', {}, s.enabled
+        ? h('span', { title: new Date(s.nextRun).toLocaleString() }, fmtUntil(s.nextRun), ' · ', new Date(s.nextRun).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+        : h('span', { class: 'faint' }, 'paused')),
+      h('td', {}, lr
+        ? h('span', { title: esc(String(lr.detail || '')) },
+            h('span', { class: 'pill small ' + (lr.ok ? 'running' : 'crashed') }, lr.ok ? 'ok' : 'fail'), ' ',
+            h('span', { class: 'faint small' }, timeAgo(lr.ts)), ' ',
+            h('span', { class: 'faint small' }, lr.by === 'manual' ? '(manual)' : ''))
+        : h('span', { class: 'faint' }, 'never')),
+      h('td', {}, s.enabled ? h('span', { class: 'pill running' }, 'enabled') : statusPill('paused')),
+      h('td', {}, h('div', { class: 'row-actions' },
+        h('button', {
+          class: 'btn sm',
+          onclick: async (e) => {
+            setBusy(e.target.closest('button'), true);
+            try {
+              const r = await api(`/api/schedules/${encodeURIComponent(s.id)}/run`, { method: 'POST' });
+              toast(r.ok ? `Ran ${s.id}: ${r.detail || 'ok'}` : `Ran ${s.id} but it failed: ${r.detail || ''}`, r.ok ? 'ok' : 'error');
+              refreshJobs();
+            } catch (err) { toast(err.message, 'error'); }
+            setBusy(e.target.closest('button'), false);
+          },
+        }, icon('play'), 'Run now'),
+        h('button', {
+          class: 'btn sm',
+          onclick: async (e) => {
+            try {
+              await api(`/api/schedules/${encodeURIComponent(s.id)}/enabled`, { method: 'POST', body: { enabled: !s.enabled } });
+              refreshJobs();
+            } catch (err) { toast(err.message, 'error'); }
+          },
+        }, s.enabled ? 'Pause' : 'Resume'),
+        h('button', {
+          class: 'btn sm danger',
+          onclick: (e) => confirmAction(e.target.closest('button'), 'Delete job?', async () => {
+            try {
+              await api(`/api/schedules/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
+              toast(`Deleted ${s.id}`, 'ok');
+              refreshJobs();
+            } catch (err) { toast(err.message, 'error'); }
+          }),
+        }, icon('trash'), 'Delete'),
+      )),
     ));
   }
   table.appendChild(tbody);
