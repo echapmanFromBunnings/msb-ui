@@ -14,6 +14,7 @@ const path = require('node:path');
 const msb = require('./lib/msb');
 const audit = require('./lib/audit');
 const creds = require('./lib/creds');
+const otel = require('./lib/otel');
 
 const PORT = Number(process.env.PORT || 4173);
 const HOST = '127.0.0.1';
@@ -818,6 +819,33 @@ route('GET', /^\/api\/audit$/, async (req, res, m, url) => {
   sendJson(res, 200, { entries: audit.recent(limit) });
 });
 
+// ---------------------------------------------------------- telemetry (OTel)
+
+// GET /api/otel — exporter config + status
+route('GET', /^\/api\/otel$/, async (req, res) => {
+  sendJson(res, 200, { config: otel.getConfig(), status: otel.getStatus() });
+});
+
+// PUT /api/otel — { enabled?, endpoint?, serviceName?, intervalSeconds? }
+route('PUT', /^\/api\/otel$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  const before = otel.getConfig();
+  const config = otel.saveConfig(body);
+  const changes = [];
+  for (const k of ['enabled', 'endpoint', 'serviceName', 'intervalSeconds']) {
+    if (before[k] !== config[k]) changes.push(`${k}: ${before[k]} -> ${config[k]}`);
+  }
+  audit.append({ action: 'update otel config', args: changes.length ? changes : ['no change'], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { ok: true, config, status: otel.getStatus() });
+});
+
+// POST /api/otel/test — run one export cycle now and report the result
+route('POST', /^\/api\/otel\/test$/, async (req, res) => {
+  const result = await otel.exportOnce();
+  sendJson(res, 200, { ...result, status: otel.getStatus() });
+});
+
 // ---------------------------------------------------------------- server
 
 function serveStatic(req, res, pathname) {
@@ -865,6 +893,8 @@ const server = http.createServer(async (req, res) => {
 // Periodically clear the binary cache so a freshly-installed msb is picked up
 // even if the very first probe ran before it existed.
 setInterval(() => msb.resetCache(), 30000).unref();
+
+otel.init(); // opt-in OTLP metrics export (data/otel.json)
 
 server.listen(PORT, HOST, () => {
   console.log(`msb-ui listening on http://${HOST}:${PORT}`);

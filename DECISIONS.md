@@ -416,3 +416,39 @@ content matches the real CLI contract:
 docs/index.html "In-app guides" feature card updated to mention both. Verified in
 browser: TOC lists all six entries; both sections render with headings, code
 blocks and callouts.
+## Item 4 - OTel telemetry export (opt-in)
+(assignment 2026-02, feature queue item 4)
+
+Design basis: the coordinator's OTel write-up (session 695a35bf files/) covers
+*guest-side* application telemetry (options A-D: OTLP-to-collector, filelog
+volume, vsock bridge). That is a bigger, guest-instrumentation problem and stays
+out of this item's scope. What this item ships is the piece msb-ui can own
+end-to-end: **host-side operational telemetry export**.
+
+- **lib/otel.js** - hand-rolled OTLP/HTTP + JSON exporter, zero npm deps. Each
+  cycle runs `msb ls` + `msb metrics <name>` for running sandboxes and POSTs
+  an OTLP ExportMetricsServiceRequest (proto3-JSON mapping, the format OTel
+  Collector OTLP/HTTP receivers accept natively) to `<endpoint>/v1/metrics`.
+  Nine gauges: cpu.percent, memory.usage/limit, disk.read/write, network.rx/tx,
+  uptime, vcpu_time - each data point tagged sandbox.name + sandbox.image,
+  resource service.name from config. Nanosecond timestamps built via BigInt
+  (JS numbers lose uint64 precision).
+- **Trade-off (documented per the brief):** OTLP/JSON instead of protobuf -
+  hand-rolling protobuf encoding with zero deps would be a large, fragile
+  amount of code for identical collector semantics; every stock collector and
+  the OTel protocol tests accept the JSON encoding. Only one bad sandbox fails
+  its own metrics call; the cycle continues.
+- **Config**: data/otel.json (gitignored), sanitized on load - endpoint must be
+  http(s) host[:port], interval clamped 5-3600s. Disabled by default; msb-ui
+  never exports unless the user opts in. PUT /api/otel is audited
+  ("update otel config" with the field changes).
+- **Routes**: GET /api/otel (config+status), PUT /api/otel, POST /api/otel/test
+  (one immediate cycle - the UI's "Test export now").
+- **UI**: new "Insights" nav group with a Telemetry view (stat cards, config
+  form, test button, error callout, 5s status poll). Nav placement decision:
+  telemetry and the upcoming usage/egress analytics share an Insights group so
+  Governance stays about policy/posture/audit.
+- **Verified**: one-shot export against a throwaway local capture server -
+  payload inspected: valid OTLP JSON, 9 metric series, correct resource/scope
+  attributes and timeUnixNano; ECONNREFUSED path surfaces in the UI error
+  callout; config defaults restored afterwards.

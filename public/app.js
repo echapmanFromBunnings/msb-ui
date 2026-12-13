@@ -184,6 +184,7 @@ const ICONS = {
   rocket: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9.5 2.5c2-1.2 4-1 4-1s.2 2-1 4c-1 1.7-3 3.4-4.6 4.4L5 12.6l-1.6-1.6-1.6-1.6 2.7-2.9C5.5 5 7.6 3.4 9.5 2.5z"/><circle cx="10.2" cy="5.8" r="1.1"/><path d="M4 12l-1.5 1.5M6.5 13.5 5 12"/></svg>',
   help: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M6.2 6.2A1.9 1.9 0 0 1 8 5c1 0 1.9.8 1.9 1.8 0 1.2-1.1 1.5-1.6 2.1-.2.3-.3.6-.3 1"/><circle cx="8" cy="11.8" r=".7" fill="currentColor" stroke="none"/></svg>',
   logs: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2a4 4 0 0 1 4 4v2.6l1.2 2.2H2.8L4 8.6V6a4 4 0 0 1 4-4z"/><path d="M6.5 13a1.6 1.6 0 0 0 3 0"/></svg>',
+  pulse: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 8h3l1.8-4.5 3.4 9 1.8-4.5h3"/></svg>',
 };
 function icon(name) {
   return h('span', { class: 'icon', html: ICONS[name] || '', style: 'display:inline-flex;width:14px;height:14px' });
@@ -406,6 +407,11 @@ const GOV_VIEWS = [
   { id: 'logs', label: 'Logs & Alerts', icon: 'logs' },
 ];
 
+// Insights area: usage analytics and telemetry export.
+const INSIGHT_VIEWS = [
+  { id: 'telemetry', label: 'Telemetry', icon: 'pulse' },
+];
+
 // Help section: onboarding, runbooks, FAQ — grouped under one nav label.
 const HELP_VIEWS = [
   { id: 'getstarted', label: 'Get started', icon: 'rocket' },
@@ -424,6 +430,13 @@ function renderNav() {
   }
   nav.appendChild(h('div', { class: 'nav-section' }, 'Governance'));
   for (const v of GOV_VIEWS) {
+    nav.appendChild(h('button', {
+      class: 'nav-item' + (state.view === v.id ? ' active' : ''),
+      onclick: () => setView(v.id),
+    }, icon(v.icon), v.label));
+  }
+  nav.appendChild(h('div', { class: 'nav-section' }, 'Insights'));
+  for (const v of INSIGHT_VIEWS) {
     nav.appendChild(h('button', {
       class: 'nav-item' + (state.view === v.id ? ' active' : ''),
       onclick: () => setView(v.id),
@@ -465,6 +478,7 @@ function setView(view) {
   else if (view === 'policies') renderPolicies(main);
   else if (view === 'security') renderSecurity(main);
   else if (view === 'logs') renderLogs(main);
+  else if (view === 'telemetry') renderTelemetry(main);
   else if (view === 'getstarted') renderGetStarted(main);
   else if (view === 'guides') renderGuides(main);
   else if (view === 'faq') renderFaq(main);
@@ -2293,8 +2307,140 @@ function closeDrawerWrap() {
   closeDrawer();
 }
 
-// patch tab switching cleanup: wrap renderDrawer calls that leave exec/logs
+// ================================================================
+//  Telemetry — opt-in OTLP/HTTP metrics export
+// ================================================================
 
+function renderTelemetry(main) {
+  main.appendChild(viewHeader('Telemetry', 'export operational metrics to an OpenTelemetry collector',
+    h('button', { class: 'btn', onclick: () => pollOtel() }, icon('refresh'), 'Refresh')));
+
+  const statusPanel = h('div', { class: 'panel' });
+  const configPanel = h('div', { class: 'panel section' });
+  main.appendChild(statusPanel);
+  main.appendChild(configPanel);
+  main.appendChild(h('div', { class: 'callout info section', html:
+    '<strong>What this exports:</strong> host-side operational telemetry — sandbox state, CPU/memory/disk/network counters and uptime, one gauge per metric per running sandbox, tagged with <span class="inline-code">sandbox.name</span> and <span class="inline-code">sandbox.image</span>. ' +
+    'msb-ui ships <strong>OTLP over HTTP + JSON</strong> (the standard collector wire format) hand-rolled with zero dependencies. Point it at an OpenTelemetry Collector with an OTLP receiver (default port 4316) and route from there to Grafana, Prometheus remote-write, SigNoz, etc. ' +
+    'In-guest application telemetry (your code\u2019s spans and app logs) is a separate concern — see the security posture guide for the guest-side options.' }));
+
+  // --- config form ---
+  let cur = null; // latest config
+  function renderConfigForm() {
+    configPanel.innerHTML = '';
+    configPanel.appendChild(h('div', { class: 'panel-title' }, 'Export configuration'));
+    const enabledCb = h('input', { type: 'checkbox', checked: cur.enabled });
+    const endpointInput = h('input', { class: 'input mono', value: cur.endpoint, placeholder: 'http://127.0.0.1:4316' });
+    const serviceInput = h('input', { class: 'input mono', value: cur.serviceName, placeholder: 'msb-ui' });
+    const intervalInput = h('input', { class: 'input', type: 'number', min: 5, max: 3600, value: cur.intervalSeconds });
+    const saveBtn = h('button', { class: 'btn primary' }, 'Save');
+    const testBtn = h('button', { class: 'btn' }, 'Test export now');
+    const testOut = h('span', { class: 'form-hint' });
+
+    saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        const r = await api('/api/otel', {
+          method: 'PUT',
+          body: {
+            enabled: enabledCb.checked,
+            endpoint: endpointInput.value.trim(),
+            serviceName: serviceInput.value.trim(),
+            intervalSeconds: parseInt(intervalInput.value, 10),
+          },
+        });
+        cur = r.config;
+        toast('Telemetry config saved', 'ok');
+        renderStatus();
+      } catch (e) {
+        toast(e.message, 'error');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+    testBtn.onclick = async () => {
+      testBtn.disabled = true;
+      testOut.textContent = 'Running export cycle…';
+      try {
+        const r = await api('/api/otel/test', { method: 'POST' });
+        if (r.ok) {
+          testOut.textContent = `Exported ${r.runningCount} running sandbox(es), ${r.metricCount} metric series delivered to the collector.`;
+          toast('Test export succeeded', 'ok');
+        } else {
+          testOut.textContent = `Export failed: ${r.error || 'unknown error'}`;
+          toast('Test export failed — check the endpoint and that a collector is listening', 'error', 7000);
+        }
+        renderStatus();
+      } catch (e) {
+        testOut.textContent = `Export failed: ${e.message}`;
+      } finally {
+        testBtn.disabled = false;
+      }
+    };
+
+    configPanel.appendChild(h('div', { class: 'form-row' },
+      h('div', { class: 'field' },
+        h('label', {}, enabledCb, ' Enable OTLP export'),
+        h('span', { class: 'form-hint' }, 'Off by default — msb-ui never phones home')),
+      h('div', { class: 'field' }, h('label', {}, 'Collector endpoint (OTLP/HTTP)'), endpointInput,
+        h('span', { class: 'form-hint' }, 'Base URL; msb-ui POSTs to <endpoint>/v1/metrics'))));
+    configPanel.appendChild(h('div', { class: 'form-row' },
+      h('div', { class: 'field' }, h('label', {}, 'Service name'), serviceInput,
+        h('span', { class: 'form-hint' }, 'Sent as the OTel resource attribute service.name')),
+      h('div', { class: 'field' }, h('label', {}, 'Export interval (seconds)'), intervalInput,
+        h('span', { class: 'form-hint' }, '5–3600; one poll of msb ls + msb metrics per cycle'))));
+    configPanel.appendChild(h('div', { class: 'form-row' }, saveBtn, testBtn, testOut));
+  }
+
+  // --- status section ---
+  function renderStatus() {
+    const st = pollOtel.last;
+    statusPanel.innerHTML = '';
+    statusPanel.appendChild(h('div', { class: 'panel-title' }, 'Export status'));
+    if (!st) {
+      statusPanel.appendChild(h('p', { class: 'muted' }, 'Loading…'));
+      return;
+    }
+    const cards = h('div', { class: 'card-grid' });
+    const enabled = st.config.enabled;
+    cards.appendChild(statCard('OTLP export', enabled ? 'Enabled' : 'Disabled', st.config.enabled ? `every ${st.config.intervalSeconds}s → ${st.config.endpoint}` : 'configure below to opt in'));
+    cards.appendChild(statCard('Successful exports', String(st.status.exportedCount), st.status.lastSuccessAt ? `last ${timeAgo(st.status.lastSuccessAt)}` : 'none yet'));
+    cards.appendChild(statCard('Failed exports', String(st.status.errorCount), st.status.lastError ? 'see error below' : ''));
+    cards.appendChild(statCard('Sandboxes last cycle', String(st.status.lastSandboxCount), 'running sandboxes sampled'));
+    cards.appendChild(statCard('Last payload', st.status.lastPayloadBytes ? fmtBytes(st.status.lastPayloadBytes) : '—', 'OTLP/JSON body size'));
+    statusPanel.appendChild(cards);
+    if (st.status.lastError) {
+      statusPanel.appendChild(h('div', { class: 'callout warn section', html:
+        `<strong>Last error:</strong> ${esc(st.status.lastError)}` +
+        (st.status.lastSuccessAt ? ` <span class="muted">(last success ${esc(timeAgo(st.status.lastSuccessAt))})</span>` : '') }));
+    }
+  }
+
+  renderStatus();
+
+  (async () => {
+    try {
+      const r = await api('/api/otel');
+      cur = r.config;
+      pollOtel.last = r;
+      renderConfigForm();
+      renderStatus();
+    } catch (e) {
+      statusPanel.innerHTML = '';
+      statusPanel.appendChild(h('div', { class: 'callout warn', html: `Could not load telemetry config: ${esc(e.message)}` }));
+    }
+  })();
+
+  viewTimer = setInterval(() => pollOtel(), 5000);
+
+  function pollOtel() {
+    api('/api/otel').then((r) => {
+      pollOtel.last = r;
+      cur = r.config;
+      renderStatus();
+    }).catch(() => {});
+  }
+}
 
 // ================================================================
 //  Guides — static in-app runbook (no external fetches)
