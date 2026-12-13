@@ -3213,6 +3213,73 @@ function renderTelemetry(main) {
   }
   loadAlertPanel();
 
+  // --- state backup & restore panel ---
+  const backupPanel = h('div', { class: 'panel section' });
+  main.appendChild(backupPanel);
+  function renderBackupPanel() {
+    backupPanel.innerHTML = '';
+    backupPanel.appendChild(h('div', { class: 'panel-title' }, 'State backup & restore'));
+    backupPanel.appendChild(h('div', { class: 'small muted', style: 'margin-bottom:10px' },
+      'Export everything this UI stores — policies, sandbox bindings, net policies, templates, schedules, and OTel/alert config — as one JSON file. ' +
+      'Secrets (webhook URL, header values) are redacted from exports and restored exports never overwrite live secrets. Registry credentials live in the OS credential store and are never included. The audit log is excluded unless you ask for it.'));
+    const includeAuditCb = h('input', { type: 'checkbox' });
+    const msg = h('div');
+    const exportBtn = h('button', {
+      class: 'btn',
+      onclick: async () => {
+        exportBtn.disabled = true;
+        try {
+          const doc = await api('/api/state-backup' + (includeAuditCb.checked ? '?audit=1' : ''));
+          const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+          downloadBlob(new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' }), `msb-ui-state-${stamp}.json`);
+          toast('State backup downloaded', 'ok');
+        } catch (e) {
+          msg.innerHTML = '';
+          msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+        } finally {
+          exportBtn.disabled = false;
+        }
+      },
+    }, 'Download backup');
+    const fileInput = h('input', { type: 'file', accept: '.json,application/json', style: 'display:none' });
+    const importBtn = h('button', { class: 'btn danger', onclick: () => fileInput.click() }, 'Restore from file…');
+    backupPanel.appendChild(h('div', { class: 'form-row', style: 'align-items:center' },
+      h('div', { class: 'field' }, h('label', {}, includeAuditCb, ' Include audit log in export')),
+      h('div', { class: 'flex', style: 'gap:8px;align-items:center' }, exportBtn, importBtn),
+    ));
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files[0];
+      fileInput.value = '';
+      if (!file) return;
+      msg.innerHTML = '';
+      let doc;
+      try {
+        doc = JSON.parse(await file.text());
+      } catch {
+        msg.appendChild(h('div', { class: 'msg error' }, 'That file is not valid JSON.'));
+        return;
+      }
+      if (doc.msbUiBackup !== 1 || !doc.files || typeof doc.files !== 'object') {
+        msg.appendChild(h('div', { class: 'msg error' }, 'Not an msb-ui state backup (missing msbUiBackup marker).'));
+        return;
+      }
+      const names = Object.keys(doc.files);
+      const btn = importBtn;
+      confirmAction(btn, `Replace local state with this backup (${names.length} file${names.length === 1 ? '' : 's'}, exported ${doc.exportedAt || '?'})?`, async () => {
+        try {
+          const r = await api('/api/state-backup/restore', { method: 'POST', body: { files: doc.files, audit: Array.isArray(doc.audit) ? doc.audit : undefined } });
+          toast(`Restored: ${r.applied.join(', ')}`, 'ok', 8000);
+          msg.innerHTML = '';
+        } catch (e) {
+          msg.innerHTML = '';
+          msg.appendChild(h('div', { class: 'msg error' }, esc(e.message)));
+        }
+      });
+    });
+    backupPanel.appendChild(msg);
+  }
+  renderBackupPanel();
+
   (async () => {
     try {
       const r = await api('/api/otel');
@@ -4247,7 +4314,9 @@ POST /api/pull                    # {image} — pull with live progress
 GET  /api/images                  # image cache with sizes
 GET  /api/snapshots               # checkpoint groups
 GET  /api/schedules               # scheduled jobs
-GET  /api/audit                   # audit trail (filtered)`),
+GET  /api/audit                   # audit trail (filtered)
+GET  /api/state-backup            # all UI state as one JSON doc (?audit=1 incl. audit log)
+POST /api/state-backup/restore   # {files:{...}} — validated, secrets never clobbered`),
     h('div', { class: 'callout info', html: 'Every mutating endpoint writes an audit entry, so agent-driven actions still show up in Logs & Alerts — the difference from raw CLI use.' }),
   ));
 

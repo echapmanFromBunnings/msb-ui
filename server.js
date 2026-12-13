@@ -1409,6 +1409,97 @@ route('POST', /^\/api\/alerts\/test$/, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------- state backup/restore
+// Export/import the UI's data/ state as a single JSON document.
+// Included: policies, sandbox-policy bindings, net policies, templates,
+// schedules, plus otel/alerts config with secret values REDACTED (header
+// values, webhook URL — never written to an export). Registry credentials
+// live in the OS credential store and are never touched. The audit log is
+// excluded unless ?audit=1 is passed on export.
+
+const BACKUP_FILES = ['policies.json', 'sandbox-policies.json', 'net-policies.json', 'sandbox-templates.json', 'schedules.json'];
+const REDACTED = '***redacted***';
+
+function redactOtelConfig(o) {
+  const out = { ...o, headers: {} };
+  for (const [k] of Object.entries(o?.headers || {})) out.headers[k] = REDACTED;
+  return out;
+}
+function redactAlertsConfig(a) {
+  return {
+    webhook: { enabled: !!a?.webhook?.enabled, url: a?.webhook?.url ? REDACTED : '', headers: Object.fromEntries(Object.keys(a?.webhook?.headers || {}).map((k) => [k, REDACTED])) },
+    types: { ...(a?.types || {}) },
+  };
+}
+
+// GET /api/state-backup?audit=1 — download all UI state as JSON
+route('GET', /^\/api\/state-backup$/, async (req, res, m, url) => {
+  const files = {};
+  for (const f of BACKUP_FILES) files[f] = loadJsonFile(path.join(__dirname, 'data', f), {});
+  files['otel.json'] = redactOtelConfig(loadJsonFile(path.join(__dirname, 'data', 'otel.json'), {}));
+  files['alerts.json'] = redactAlertsConfig(loadJsonFile(path.join(__dirname, 'data', 'alerts.json'), {}));
+  const doc = {
+    msbUiBackup: 1,
+    exportedAt: new Date().toISOString(),
+    files,
+  };
+  if (url.searchParams.get('audit') === '1') doc.audit = audit.recent(100000);
+  audit.append({ action: 'export state backup', args: [url.searchParams.get('audit') === '1' ? 'incl-audit' : 'no-audit'], ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, doc);
+});
+
+// POST /api/state-backup/restore — { files: {...}, audit?: [...] }
+// Validates the allow-list and shapes; skips redacted secret placeholders so
+// an export never clobbers live secrets with "***redacted***".
+route('POST', /^\/api\/state-backup\/restore$/, async (req, res) => {
+  const body = await readBody(req).catch((e) => ({ __error: e.message }));
+  if (body.__error) return fail(res, 400, body.__error);
+  if (!body.files || typeof body.files !== 'object') return fail(res, 400, 'files object is required');
+  const incoming = {};
+  const applied = [];
+  for (const [name, val] of Object.entries(body.files)) {
+    if (!BACKUP_FILES.includes(name) && name !== 'otel.json' && name !== 'alerts.json') {
+      return fail(res, 400, `Refusing unknown file: ${name}`);
+    }
+    if (val === null || typeof val !== 'object' || Array.isArray(val)) return fail(res, 400, `${name} must be a JSON object`);
+    if (name === 'otel.json' || name === 'alerts.json') {
+      // keep the live secret where the export carries a placeholder
+      const live = loadJsonFile(path.join(__dirname, 'data', name), {});
+      const scrub = (o) => {
+        if (o && typeof o === 'object' && !Array.isArray(o)) {
+          for (const [k, v] of Object.entries(o)) {
+            if (v === REDACTED) delete o[k];
+            else scrub(v);
+          }
+        }
+      };
+      scrub(val);
+      // merge: keys absent from the export keep their live value
+      incoming[name] = { ...live, ...val };
+    } else {
+      incoming[name] = val;
+    }
+  }
+  for (const name of Object.keys(incoming)) {
+    if (name === 'schedules.json') {
+      // recompute next-run so restored schedules do not fire a catch-up storm
+      const now = Date.now();
+      for (const s of Object.values(incoming[name])) {
+        if (!s.nextRun || s.nextRun < now) s.nextRun = computeNextRun(s);
+      }
+    }
+    saveJsonFile(path.join(__dirname, 'data', name), incoming[name]);
+    applied.push(name);
+  }
+  if (Array.isArray(body.audit)) {
+    const lines = body.audit.filter((e) => e && typeof e === 'object').map((e) => JSON.stringify(e));
+    if (lines.length) fs.appendFileSync(path.join(__dirname, 'data', 'audit.jsonl'), lines.join('\n') + '\n');
+    applied.push(`audit(+${lines.length})`);
+  }
+  audit.append({ action: 'restore state backup', args: applied, ok: true, exitCode: null, durationMs: 0 });
+  sendJson(res, 200, { ok: true, applied });
+});
+
 // ---------------------------------------------------------------- server
 
 function serveStatic(req, res, pathname) {

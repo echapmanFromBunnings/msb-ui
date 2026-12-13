@@ -714,3 +714,11 @@ can never take the server down at boot.
 - Deliberately two-field minimal: policies, egress and limits stay in the full `+ New sandbox` slide-over so there are two obvious paths, not one buried one.
 - Ordinary empty states preserved: sandboxless-with-images keeps the plain empty table; msb-not-detected now says so honestly (boot() awaits `/api/status` before the first sandbox poll, so the flag is never guessed).
 - Browser-verified all three branches by stubbing state (real host has sandboxes, so the guided panel only renders under the stub).
+
+## State backup & restore
+
+- `GET /api/state-backup` exports one JSON doc covering every UI-state file: policies, sandbox-policy bindings, net policies, templates, schedules, plus otel.json and alerts.json. `?audit=1` appends the audit log (opt-in, capped at 100k entries).
+- Secrets policy: OTel header values and the alert webhook URL are exported as `***redacted***` placeholders; restore deletes placeholder keys before merging, so an export can never clobber live secrets. Registry credentials live in the OS credential store and are out of scope entirely. Audit log excluded by default.
+- `POST /api/state-backup/restore` allow-lists filenames (rejects path traversal and unknown files), requires plain JSON objects, recomputes `nextRun` for restored schedules so they don't fire a catch-up storm, and audit-logs both directions.
+- UI: "State backup & restore" panel at the bottom of the Telemetry view — Download backup (with include-audit checkbox), Restore from file with marker validation (`msbUiBackup: 1`) and a confirm dialog.
+- Verified: export contents + audit logging, restore round-trip, traversal rejection (`../evil.json` → 400), shape rejection, and the in-browser panel/download path.
