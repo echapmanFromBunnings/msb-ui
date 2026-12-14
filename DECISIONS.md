@@ -729,3 +729,33 @@ can never take the server down at boot.
 - "Top operations" and "Sandbox activity" now sit side by side in a `.two-col .dash-two` grid (equal-height panels, collapses to one column below 1100px) — matches the dashboard discipline and removes the long scroll.
 - Number consistency: per-day and per-action "Failed" counts included policy-blocked failures while the headline "Failed" card explicitly says "non-blocked failures". Both now exclude blocked ops, so the table columns reconcile with the card.
 - Verified in browser: card row geometry, equal-height panels, and an exact reconciliation of one day's ops/fail/blocked (28/2/1) against raw audit data; digest total (144) matches the raw 7-day window. Light mode needs no overrides — the view is all CSS custom properties.
+
+## Pages landing refresh (2026-12-14)
+
+The GitHub Pages landing (docs/index.html) hadn't been touched since the runbooks batch
+(207a8c0) while ~30 features landed after it. Refreshed it to represent the app as it is
+today, keeping the zero-dependency single-file structure:
+
+- **Restructured Features into four groups** matching the app's own navigation areas —
+  Operations, Governance, Insights, Automation & workflow — 21 cards total. Every card maps
+  to a shipped feature: exec console + Files transfer, snapshots/restore/fork, image pull &
+  build, policies with honest labels, security posture, Logs & Alerts with derived alerts
+  and pre-filtered drill-downs, webhook/browser alert notifications, audit export, state
+  backup/restore with redaction, usage & egress analytics, quotas, weekly reports,
+  scheduled jobs, templates, OTLP export with custom headers, version awareness +
+  self-update, keyboard shortcuts, onboarding/themes.
+- **Mock sidebar now mirrors the real nav** (primary views plus Governance and Insights
+  group labels) instead of the old six-item list.
+- **New automation.svg figure** (docs/assets/) showing the scheduling loop — Jobs view →
+  schedules.json → server tick → msb CLI → audit + alerts — with the honest note that
+  schedules only fire while the server runs. Drawn in the existing lifecycle.svg style.
+- Security section honesty box updated: audit coverage now explicitly includes console
+  exec, scheduled jobs, pulls/builds, restores, and backup/restore.
+- **README.md**: feature table expanded to cover everything that shipped after it
+  (files, images, templates, jobs, logs & alerts, audit export, insights, telemetry,
+  backup, version awareness, quality-of-life row); architecture bullets added for
+  lib/otel.js, lib/alerts.js, lib/creds.js; the stale "publishing" section (which still
+  said this wasn't a git repo) replaced with the actual main/docs Pages setup.
+
+Verified in the browser: 21 cards across 4 three-column grids, all four SVG assets load,
+mock sidebar fits its min-height with the longer nav, no horizontal overflow.

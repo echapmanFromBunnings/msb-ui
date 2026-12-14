@@ -65,6 +65,7 @@
   .mock-side .mb { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 650; padding: 4px 8px 12px; }
   .mock-nav div { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-muted); padding: 6px 8px; border-radius: 6px; margin-bottom: 2px; }
   .mock-nav div.act { background: var(--accent-bg); color: var(--accent-strong); }
+  .mock-nav div.ng { font-size: 9.5px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-faint); padding: 10px 8px 4px; margin-bottom: 0; }
   .mock-main { flex: 1; padding: 18px; }
   .mock-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
   .mstat { background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
@@ -93,6 +94,11 @@
   .card h3 { font-size: 15px; margin-bottom: 6px; }
   .card p { font-size: 13px; color: var(--text-muted); }
   .card p b { color: var(--text); font-weight: 600; }
+
+  .fgroup { display: flex; align-items: center; gap: 14px; margin: 46px 0 16px; }
+  .fgroup .gl { font-size: 12px; text-transform: uppercase; letter-spacing: 1.3px; font-weight: 700; color: var(--accent-strong); white-space: nowrap; }
+  .fgroup .gn { font-size: 12.5px; color: var(--text-faint); }
+  .fgroup::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 
   .sec-cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
   .sec-card { border-radius: 12px; padding: 22px; border: 1px solid; }
@@ -162,8 +168,8 @@
     <h1>Your microVM sandboxes,<br><span class="thin">one honest console.</span></h1>
     <p class="tag">msb-ui is a zero-dependency local web console for
       <a href="https://github.com/superradcompany/microsandbox">microsandbox</a> — live metrics,
-      an exec console, log tails, snapshots, and an append-only audit log for the
-      <span class="mono">msb</span> CLI. Runs on your machine, bound to localhost.</p>
+      an exec console, snapshots, scheduled jobs, usage analytics, and an append-only audit
+      log for the <span class="mono">msb</span> CLI. Runs on your machine, bound to localhost.</p>
     <div class="cta">
       <a class="btn primary" href="#start">Get started</a>
       <a class="btn" href="#features">See what it does</a>
@@ -171,8 +177,8 @@
     <div class="badges">
       <span class="badge">verified against <b>msb 0.8.5</b></span>
       <span class="badge"><b>0</b> npm dependencies</span>
-      <span class="badge"><b>1</b> command to run</span>
       <span class="badge">localhost-only <b>127.0.0.1</b></span>
+      <span class="badge"><b>dark &amp; light</b> themes</span>
     </div>
 
     <div class="quickstart">
@@ -206,8 +212,14 @@
           <div>⬡ Sandboxes</div>
           <div>▤ Images</div>
           <div>◉ Snapshots</div>
+          <div>◷ Jobs</div>
+          <div class="ng">Governance</div>
+          <div>▦ Policies</div>
           <div>⛨ Security</div>
-          <div>▤ Guides</div>
+          <div>≡ Logs &amp; Alerts</div>
+          <div class="ng">Insights</div>
+          <div>◔ Telemetry</div>
+          <div>∿ Usage &amp; egress</div>
         </div>
       </div>
       <div class="mock-main">
@@ -240,12 +252,15 @@
     <div class="sec-label">Features</div>
     <h2 class="sec">Built for people who actually run sandboxes</h2>
     <p class="sec-sub">Everything below is wired to the real <span class="mono">msb</span> CLI and
-      verified live — no mock data, no placeholders.</p>
+      verified live — no mock data, no placeholders. Grouped into the four areas the app is
+      organised around: Operations, Governance, Insights, and Automation.</p>
+
+    <div class="fgroup"><span class="gl">Operations</span><span class="gn">run, inspect, and steer sandboxes</span></div>
     <div class="grid">
       <div class="card">
         <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1"/><rect x="9" y="9" width="5.5" height="5.5" rx="1"/></svg></div>
         <h3>Ops dashboard</h3>
-        <p>State counts, image and snapshot tallies, a lifecycle event feed and recent audit entries — the landing view is an overview, not a stats row bolted on.</p>
+        <p>Host health strip (msb version, hypervisor status), fleet counters, memory and CPU in use, a recent-activity feed, alert count and quick actions — a landing view, not a stats row bolted on.</p>
       </div>
       <div class="card">
         <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 12.5 5 8l3 3 3-5 3.5 6.5"/><rect x="1.5" y="1.5" width="13" height="13" rx="2"/></svg></div>
@@ -254,25 +269,117 @@
       </div>
       <div class="card">
         <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="m4.5 6.5 2 2-2 2M8 10.5h3.5"/></svg></div>
-        <h3>Faithful exec console</h3>
-        <p>Commands run through <span class="mono">msb exec</span> exactly — no hidden shell. Command history with ↑/↓, stdout/stderr/exit codes, and a live re-run mode.</p>
+        <h3>Exec console &amp; file transfer</h3>
+        <p>Commands run through <span class="mono">msb exec</span> exactly — no hidden shell. History, stdout/stderr/exit codes, preset chips, and a Files tab to push and pull files in a running sandbox. Every exec is audit-logged.</p>
       </div>
       <div class="card">
         <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2"/></svg></div>
-        <h3>Snapshots &amp; forks</h3>
-        <p>Capture checkpoint groups before risky experiments, restore, fork a running sandbox copy-on-write — with an explicit opt-in for the CLI's inherit-resources flag.</p>
+        <h3>Snapshots, restore &amp; fork</h3>
+        <p>Capture checkpoints from a running sandbox, restore, fork a copy-on-write clone — with an explicit opt-in for the CLI's inherit-resources flag, and the Windows remove-bug workaround surfaced as exact text.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 12.5V4.5A1.5 1.5 0 0 1 3.5 3h6L14 7.5v5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5z"/><path d="M9.5 3v4.5H14"/></svg></div>
+        <h3>Image pull &amp; build</h3>
+        <p>Pull images from any registry with registry + tag input and live CLI output; build from a Dockerfile or Sandboxfile through a guided flow. Both are audit-logged.</p>
       </div>
       <div class="card">
         <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4h11M6.5 2h3M4 4l.7 9.5a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L12 4"/></svg></div>
         <h3>Log tails that behave</h3>
         <p>Polled guest output with autoscroll that <b>pauses when you scroll up</b>, a connection-state indicator, and per-sandbox targeting.</p>
       </div>
+    </div>
+
+    <div class="fgroup"><span class="gl">Governance</span><span class="gn">policy, posture, and an honest trail</span></div>
+    <div class="grid">
       <div class="card">
         <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5 13.5 4v4c0 3.5-2.3 5.6-5.5 6.5C4.8 13.6 2.5 11.5 2.5 8V4z"/><path d="m5.8 8 1.6 1.6 3-3.2"/></svg></div>
-        <h3>In-app guides</h3>
-        <p>A built-in runbook: credentials, egress policy, lifecycle hygiene, security posture, safe sandbox definitions and warm workers from snapshots — no wiki-hopping required.</p>
+        <h3>Policies, honestly labelled</h3>
+        <p>Store per-sandbox policy intent; egress and resource limits are enforced natively by the hypervisor at create time. The UI says <i>"requires recreate"</i> instead of pretending live edits work.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.5v4l2.6 1.6"/></svg></div>
+        <h3>Security posture</h3>
+        <p>Per-sandbox posture rows — mounts, egress settings, blocked-egress counts from audit data, registry login status — plus a clear "what this UI adds vs. doesn't" grid.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 3h12M2 6.5h12M2 10h8M2 13.5h5"/></svg></div>
+        <h3>Logs &amp; alerts</h3>
+        <p>A filterable audit timeline plus derived alerts (crashes, policy denials, failed pulls, resource pressure). Clicking an alert opens the timeline <b>pre-filtered to what it's about</b>.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8a4 4 0 0 1 4 4v2.7l1.4 2.5H2.6L4 8.5V5.8a4 4 0 0 1 4-4z"/><path d="M6.5 13.5a1.6 1.6 0 0 0 3 0"/></svg></div>
+        <h3>Alerts with teeth</h3>
+        <p>Optional delivery for new alerts: a webhook POST with custom headers, and browser notifications with per-type toggles. Deduplicated — the same condition never re-notifies.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="1.5" width="9" height="13" rx="1.5"/><path d="M5 5h3M5 8h3M11.5 6.5v8h3"/></svg></div>
+        <h3>Audit log &amp; export</h3>
+        <p>Append-only JSONL with secret-looking arguments redacted. Export the filtered timeline as JSON or CSV — what you see on screen is what you export.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5v8.5M4.8 7.2 8 10.5l3.2-3.3"/><path d="M2 12.5h12v1.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5z"/></svg></div>
+        <h3>State backup &amp; restore</h3>
+        <p>Export all UI state — policies, templates, schedules, telemetry config — as one JSON file, with <b>secrets redacted</b> on the way out and credential stores never touched. Import validates before applying.</p>
       </div>
     </div>
+
+    <div class="fgroup"><span class="gl">Insights</span><span class="gn">what your fleet actually does</span></div>
+    <div class="grid">
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 14V6M6 14V2M10 14V8M14 14V4"/></svg></div>
+        <h3>Usage &amp; egress analytics</h3>
+        <p>Most-run commands and most-requested or <b>blocked</b> egress domains, ranked over a selectable window — all derived from audit data, with drill-down to the underlying rows.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="3" width="13" height="4" rx="1"/><rect x="1.5" y="9" width="8" height="4" rx="1"/></svg></div>
+        <h3>Quotas &amp; usage</h3>
+        <p>Configured memory/CPU limits per sandbox against live usage, with an honest <i>"not reported by msb"</i> state wherever the CLI keeps quiet.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2.5" width="12" height="11.5" rx="1.5"/><path d="M2 6h12M5.5 1.5v2M10.5 1.5v2"/><path d="m5.5 10 1.7 1.7 3.3-3.4"/></svg></div>
+        <h3>Weekly report</h3>
+        <p>A 7-day digest — operations by action, top commands, blocked attempts, per-day activity and estimated lifetimes — exportable as CSV or JSON.</p>
+      </div>
+    </div>
+
+    <div class="fgroup"><span class="gl">Automation &amp; workflow</span><span class="gn">set it once, keep it honest</span></div>
+    <div class="grid">
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.5V8l2.5 1.5"/></svg></div>
+        <h3>Scheduled jobs</h3>
+        <p>Recurring tasks from the UI — start a sandbox on a schedule, snapshot nightly, clean up crashed ones hourly. Next run, last result, pause/resume; runs are audit-logged.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 3.5h11v9h-11z"/><path d="M5.5 7h5M5.5 9.5h3"/></svg></div>
+        <h3>Sandbox templates</h3>
+        <p>Save frequent create configurations — image, resources, network policy, command — as named templates and apply them from the create flow.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 8h3l2-4.5L9 12l2-4h3.5"/></svg></div>
+        <h3>OTel telemetry export</h3>
+        <p>Opt-in OTLP/HTTP export of sandbox metrics — endpoint, interval and <b>custom auth headers</b>, hand-rolled with zero dependencies. Header values are treated as secrets and never logged.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5a6.5 6.5 0 1 1-6.4 7.7"/><path d="M1.5 4.5 1.6 9h4.5"/><path d="M8 4.5V8l2.3 1.4"/></svg></div>
+        <h3>Version awareness &amp; self-update</h3>
+        <p>Cached check against the latest msb release shows an <i>update available</i> note on the dashboard; a conservative msb-ui self-update shows the diff first and never pulls automatically.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="3.5" width="13" height="9" rx="1.5"/><path d="M4 6.5h.01M7 6.5h.01M10 6.5h.01M4.5 9.5h7"/></svg></div>
+        <h3>Keyboard shortcuts</h3>
+        <p><span class="mono">g</span> then a letter jumps between views, <span class="mono">/</span> focuses the active filter, <span class="mono">?</span> opens the cheat sheet — and never fires while you're typing.</p>
+      </div>
+      <div class="card">
+        <div class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5"/><path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none" opacity=".35"/></svg></div>
+        <h3>Onboarding, themes &amp; guides</h3>
+        <p>First-run guided sandbox creation replaces the bare empty table; dark and light themes remember your choice; built-in runbooks cover credentials, egress, safe sandbox definitions and warm workers.</p>
+      </div>
+    </div>
+
+    <figure class="fig">
+      <img src="assets/automation.svg" alt="Automation diagram — schedules defined in the Jobs view are ticked by the msb-ui server, which runs msb CLI actions and records results in the audit log and alerts">
+      <figcaption>How scheduling works — schedules fire while the msb-ui server is running; every run lands in the audit log and can raise alerts.</figcaption>
+    </figure>
     <figure class="fig">
       <img src="assets/architecture.svg" alt="Architecture diagram — browser talks to a zero-dependency Node server on localhost, which shells out to the msb CLI; each sandbox runs in its own hardware-virtualized microVM">
       <figcaption>How it fits together — one localhost server shelling out to the <span class="mono">msb</span> CLI, with every sandbox in its own microVM.</figcaption>
@@ -312,7 +419,8 @@
       <figcaption>Credential flow — the host keyring is the only home for registry secrets; the guest never sees them.</figcaption>
     </figure>
     <div class="honesty">
-      <b>The audit log</b> records every mutating CLI call made through the UI — with
+      <b>The audit log</b> records every mutating CLI call made through the UI — console exec
+      runs, scheduled jobs, image pulls and builds, restores, backup/restore included — with
       secret-looking arguments redacted. It doesn't cover <span class="mono">msb</span>
       run directly in a terminal, and it isn't tamper-proof: it lives on the same host
       as everything else. Policy is fixed at sandbox creation — the UI says

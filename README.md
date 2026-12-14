@@ -24,17 +24,28 @@ bound to `127.0.0.1`.
 
 | | |
 |---|---|
-| 🖥️ **Dashboard** | Ops-style landing view: sandbox counts by state, image/snapshot tallies, lifecycle event feed, recent audit entries, quick actions |
-| 📦 **Sandboxes** | List with live status pills; start / stop / remove (stop-then-remove confirm, no silent force); per-sandbox drawer |
+| 🖥️ **Dashboard** | Ops-style landing view: host health strip, fleet counters, memory/CPU in use, recent activity feed, alert count, quick actions |
+| 📦 **Sandboxes** | List with live status pills; start / stop / remove (stop-then-remove confirm, no silent force); crashed/stale cleanup affordance; per-sandbox drawer |
 | 📊 **Metrics** | Point-in-time `msb metrics` polled every 5s into rolling buffers, drawn as canvas sparklines/area charts (CPU, memory, net, disk) — no chart libs |
-| ⌨️ **Exec console** | Faithful `msb exec` passthrough (no hidden shell), command history (↑/↓), stdout/stderr/exit-code trailer, live re-run mode |
+| ⌨️ **Exec console** | Faithful `msb exec` passthrough (no hidden shell), history (↑/↓), preset chips, stdout/stderr/exit-code trailer, live re-run mode — every run audit-logged |
+| 📁 **File transfer** | Push a file into, or pull a file out of, a running sandbox from the drawer's Files tab |
 | 🧾 **Live logs** | Polled log tail with autoscroll that pauses when you scroll up, connection-state indicator |
-| 📸 **Snapshots** | Checkpoint groups: capture, browse checkpoints, restore, remove — with a documented workaround for a Windows CLI bug |
-| 🍴 **Fork** | Copy-on-write fork of a running sandbox, with an explicit opt-in for `--dangerously-inherit-resources` |
-| 🔒 **Security** | Per-sandbox findings (mounts, egress posture, limits), server-side append-only audit log with redacted args, isolation-model posture note |
+| 📸 **Snapshots** | Capture checkpoints from a running sandbox, restore, remove — with the documented workaround for a Windows CLI bug |
+| 🍴 **Fork** | Copy-on-write fork of a running sandbox (or clone from a snapshot), with an explicit opt-in for `--dangerously-inherit-resources` |
+| 🏗️ **Images** | Pull from any registry with live CLI output; guided build from a Dockerfile/Sandboxfile; pulls and builds audit-logged |
+| 🗂️ **Templates** | Save frequent create configurations (image, resources, network policy, command) and apply them from the create flow |
+| ⏰ **Jobs** | Scheduled start / snapshot / cleanup tasks — next run, last result, pause/resume; runs are audit-logged (they only fire while the server runs) |
+| 🔔 **Logs & Alerts** | Filterable audit timeline plus derived alerts (crashes, denials, resource pressure); alert clicks arrive pre-filtered; optional webhook + browser notifications, deduplicated |
+| 📤 **Audit export** | Download the filtered timeline as JSON or CSV |
+| 📈 **Insights** | Usage & egress analytics (top commands, most requested/blocked domains), quotas, weekly report — all derived from audit data |
+| 📡 **Telemetry** | Opt-in OTLP/HTTP metrics export with custom auth headers — header values treated as secrets, never logged |
+| 🔒 **Security** | Per-sandbox findings (mounts, egress posture, limits, blocked-egress counts), isolation-model posture note |
 | 🌐 **Egress allow-lists** | Store intent per sandbox; applied via msb's **native** create-time network policy — real enforcement, honestly labelled |
 | 🔑 **Registry credentials** | Managed via `msb registry login --password-stdin` into Windows Credential Manager; never in argv, logs, or the UI after submit |
-| 📖 **Guides** | In-app runbook: credentials in sandboxes, egress policy, lifecycle hygiene, security posture |
+| 💾 **Backup & restore** | One-file export of UI state (policies, templates, schedules, config) with secrets redacted; validated import |
+| 🆙 **Version awareness** | Cached check for a newer `msb` release; conservative msb-ui self-update that shows what would change |
+| 🎨 **Quality of life** | Keyboard shortcuts (`g`-jumps, `/` filter, `?` help), first-run onboarding, dark & light themes |
+| 📖 **Guides** | In-app runbook: credentials, egress policy, lifecycle hygiene, security posture, safe sandbox definitions, warm workers |
 
 ## Quick start
 
@@ -76,7 +87,7 @@ browser), `-SkipServer` (checks + alias only).
 ```mermaid
 flowchart LR
     subgraph browser [Browser · vanilla JS]
-        UI[Views: dashboard · sandboxes · images · snapshots · security · guides]
+        UI[Views: dashboard · sandboxes · images · snapshots · jobs · policies · security · logs · insights · help]
         CH[charts.js — canvas sparklines]
         LS[(localStorage: events, exec history)]
     end
@@ -100,6 +111,11 @@ flowchart LR
   returns a structured `MSB_NOT_INSTALLED` result instead of crashing.
 - **`lib/audit.js`** — appends one JSON line per mutating CLI call to
   `data/audit.jsonl`; redacts secret-looking flag values.
+- **`lib/otel.js` / `lib/alerts.js`** — opt-in OTLP/HTTP metrics export (custom auth
+  headers supported, values never logged) and derived alert notifications (webhook +
+  browser, deduplicated) — both config-driven from `data/`.
+- **`lib/creds.js`** — registry passwords go through stdin into the OS credential
+  store; they never appear in argv, logs, or the audit stream.
 - **`public/`** — the whole frontend: one `index.html`, `styles.css` (design tokens,
   dark theme), `app.js` (router, views, drawer, polling), `charts.js` (DPR-aware
   canvas chart helpers). No frameworks, no npm packages, no build.
@@ -139,19 +155,10 @@ flowchart LR
 
 ## Publishing the landing page (GitHub Pages)
 
-`docs/index.html` is a fully self-contained landing page (inline CSS/JS, no external
-requests). To publish it:
-
-1. Create a GitHub repository and push this folder to it (this checkout is not yet a
-   git repo):
-   ```powershell
-   cd D:\github\msb-ui
-   git init && git add -A && git commit -m "msb-ui"
-   git remote add origin https://github.com/<you>/<repo>.git
-   git push -u origin main
-   ```
-2. On GitHub: **Settings → Pages → Source: Deploy from a branch → `main` / `docs`**.
-3. The page is served at `https://<you>.github.io/<repo>/`.
+`docs/index.html` is a fully self-contained landing page (inline CSS, no external
+requests). It is published from this repository's **`main` branch, `/docs` folder**
+(Settings → Pages → Source: Deploy from a branch) and served at
+`https://echapmanFromBunnings.github.io/msb-ui/` once Pages is enabled.
 
 ## Use with coding agents
 
